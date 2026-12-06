@@ -3,40 +3,121 @@
   'use strict';
 
   const $ = (sel, el = document) => el.querySelector(sel);
+  const $$ = (sel, el = document) => Array.from(el.querySelectorAll(sel));
+  const body = document.body;
   const content = $('#content');
-  const calEl = $('#cal');
-  const statusEl = $('#status');
   const side = $('#side');
+  const sideBody = $('#side-body');
+  const qInput = $('#q');
+  const searchForm = $('#search-form');
+  const sideToggle = $('#side-toggle');
+  const searchToggle = $('#search-toggle');
+  const backLink = $('#back');
+  const HOME = backLink.getAttribute('href');
+  const mqMobile = window.matchMedia('(max-width: 900px)');
 
-  const state = { data: null, days: [], dayMap: new Map(), openMonths: new Set(), current: null, view: null };
+  const NO_FILTERS = { k: 'all', w: '', from: '', to: '' };
+  const state = {
+    data: null, days: [], dayMap: new Map(), monthMap: new Map(), yms: [], cuts: [0, 0], anyPending: false,
+    view: null, current: null, ctxYm: null, calYm: null, prev: null, next: null,
+    lastDay: null, search: null, searchSnap: null, sideMode: null, seq: 0,
+  };
+
+  // ── Icone (tratti in stile Lucide) ────────────────────────────────────────
+  const P = {
+    chevL: '<path d="m15 18-6-6 6-6"/>',
+    chevR: '<path d="m9 18 6-6-6-6"/>',
+    chevDown: '<path d="m6 9 6 6 6-6"/>',
+    calendar: '<rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/>',
+    filters: '<path d="M21 4h-7"/><path d="M10 4H3"/><path d="M21 12h-9"/><path d="M8 12H3"/><path d="M21 20h-5"/><path d="M12 20H3"/><path d="M14 2v4"/><path d="M8 10v4"/><path d="M16 18v4"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
+    fileText: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+    mic: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/>',
+    video: '<path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/>',
+    image: '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
+    film: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/>',
+    file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
+    music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+    sticker: '<path d="M15.5 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2V8.5Z"/><path d="M15 3v4a2 2 0 0 0 2 2h4"/><path d="M8 13h.01"/><path d="M16 13h.01"/><path d="M10 16s.8 1 2 1 2-1 2-1"/>',
+    poll: '<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>',
+    mapPin: '<path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/><circle cx="12" cy="10" r="3"/>',
+    user: '<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+    dice: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M16 8h.01"/><path d="M8 8h.01"/><path d="M8 16h.01"/><path d="M16 16h.01"/><path d="M12 12h.01"/>',
+    box: '<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+    reply: '<path d="m9 17-5-5 5-5"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>',
+    forward: '<path d="m15 17 5-5-5-5"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/>',
+    pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z"/>',
+    info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+    clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+    check: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m22 4-10 10.01-3-3"/>',
+    alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+  };
+  const ico = (name, size = 16, sw = 2) => `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">${P[name]}</svg>`;
 
   // ── Formattazione ─────────────────────────────────────────────────────────
   const pad = (n) => String(n).padStart(2, '0');
-  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+  const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
   const utcDate = (day) => new Date(day + 'T12:00:00Z');
-  const fmtDayShort = (day) => utcDate(day).toLocaleDateString('it-IT',
-    { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  const fmtDayLong = (day) => cap(utcDate(day).toLocaleDateString('it-IT',
+    { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }));
+  const fmtDayRow = (day) => cap(utcDate(day).toLocaleDateString('it-IT',
+    { weekday: 'long', day: 'numeric', timeZone: 'UTC' }));
+  const ymDate = (ym) => new Date(ym + '-15T12:00:00Z');
+  const ymLabel = (ym) => cap(ymDate(ym).toLocaleDateString('it-IT', { month: 'long', year: 'numeric', timeZone: 'UTC' }));
+  const monthName = (ym) => ymDate(ym).toLocaleDateString('it-IT', { month: 'long', timeZone: 'UTC' });
   const fmtNum = (n) => Number(n || 0).toLocaleString('it-IT');
+  const plural = (n, one, many) => `${fmtNum(n)} ${Number(n) === 1 ? one : many}`;
   const fmtDur = (secs) => {
     const s = Math.round(secs || 0);
     const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
     return h ? `${h}:${pad(m)}:${pad(x)}` : `${m}:${pad(x)}`;
   };
-  const fmtHours = (secs) => {
-    const m = Math.round((secs || 0) / 60);
+  const fmtAudio = (secs) => {
+    const s = Math.round(secs || 0);
+    if (s < 60) return `${s} s`;
+    const m = Math.round(s / 60);
     return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${pad(m % 60)} min`;
   };
-  const fmtWhen = (iso) => (iso ? new Date(iso).toLocaleString('it-IT',
-    { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—');
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g,
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const linkify = (s) => esc(s).replace(/\bhttps?:\/\/[^\s<]+/g, (url) => {
-    let trail = '';
-    while (/[.,;:!?)\]]$/.test(url)) { trail = url.slice(-1) + trail; url = url.slice(0, -1); }
-    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>${trail}`;
-  });
-  const colorClass = (key) => (key === null || key === undefined ? 'cx' : 'c' + (key % 8));
+  const linkify = (s) => {
+    const str = String(s ?? '');
+    const re = /\bhttps?:\/\/[^\s<>"']+/g;
+    let out = '';
+    let last = 0;
+    let m;
+    while ((m = re.exec(str))) {
+      let url = m[0];
+      let trail = '';
+      while (/[.,;:!?)\]]$/.test(url)) { trail = url.slice(-1) + trail; url = url.slice(0, -1); }
+      out += esc(str.slice(last, m.index))
+        + `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>` + esc(trail);
+      last = m.index + m[0].length;
+    }
+    return out + esc(str.slice(last));
+  };
+  const colorClass = (key) => (key === null || key === undefined ? 'cx' : 'c' + (Number(key) % 8));
+  const initial = (name) => { const ch = Array.from(String(name || '').trim())[0]; return ch ? ch.toUpperCase() : '?'; };
   const secsOf = (t) => { const [h, m, s] = t.split(':').map(Number); return h * 3600 + m * 60 + (s || 0); };
+  const hm = (t) => String(t || '').slice(0, 5);
+  const localKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const validDay = (s) => (/^\d{4}-\d{2}-\d{2}$/.test(s || '') ? s : '');
+
+  // «oggi alle 06:12», «ieri alle 06:12», «l'8 dicembre alle 06:12»
+  function relWhen(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const now = new Date();
+    const yest = new Date(now);
+    yest.setDate(now.getDate() - 1);
+    const time = d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+    if (localKey(d) === localKey(now)) return `oggi alle ${time}`;
+    if (localKey(d) === localKey(yest)) return `ieri alle ${time}`;
+    const n = d.getDate();
+    const art = n === 1 || n === 8 || n === 11 ? `l'${n}` : `il ${n}`;
+    const year = d.getFullYear() !== now.getFullYear() ? ' ' + d.getFullYear() : '';
+    return `${art} ${d.toLocaleDateString('it-IT', { month: 'long' })}${year} alle ${time}`;
+  }
 
   // ── API ───────────────────────────────────────────────────────────────────
   async function api(path, params = {}) {
@@ -50,190 +131,374 @@
     return j;
   }
 
-  const errorCard = (msg) => `<div class="card notice err">⚠️ ${esc(msg)}</div>`;
-  const loading = (txt = 'Caricamento…') => { content.innerHTML = `<div class="loading">${esc(txt)}</div>`; };
-
-  // ── Calendario ────────────────────────────────────────────────────────────
-  function level(n) { return n >= 80 ? 4 : n >= 30 ? 3 : n >= 10 ? 2 : 1; }
-
-  function renderCalendar() {
-    const months = state.data.months.slice().reverse();     // il mese più recente in alto
-    let html = '';
-    let year = null;
-    for (const mo of months) {
-      const y = mo.ym.slice(0, 4);
-      if (y !== year) { year = y; html += `<div class="cal-year">${y}</div>`; }
-      const open = state.openMonths.has(mo.ym);
-      html += `<div class="cal-month${open ? ' open' : ''}">
-        <button type="button" class="cal-mhead" data-ym="${mo.ym}" aria-expanded="${open}">
-          <span class="cal-mname">${esc(cap(mo.label.replace(/ \d{4}$/, '')))}</span>
-          <span class="cal-mcount" title="${fmtNum(mo.n)} messaggi, ${fmtNum(mo.n_voice)} vocali">${fmtNum(mo.n)}${mo.n_pending ? ' ⏳' : ''}</span>
-        </button>`;
-      if (open) html += monthGrid(mo);
-      html += '</div>';
-    }
-    calEl.innerHTML = html;
+  const busy = (on) => content.setAttribute('aria-busy', on ? 'true' : 'false');
+  const noticeCard = (text) => `<section class="card notice"><p>${esc(text)}</p></section>`;
+  function showError(msg) {
+    busy(false);
+    body.classList.remove('has-bar');
+    content.innerHTML = `<section class="card notice err" role="alert">${ico('alert', 18)}<p>${esc(msg)}</p></section>`;
   }
 
-  function monthGrid(mo) {
-    const [y, m] = mo.ym.split('-').map(Number);
-    const first = new Date(Date.UTC(y, m - 1, 1));
+  // ── Vista corrente: classi, intestazione, pannello laterale ───────────────
+  function enterView(v) {
+    if (state.view === 'search' && v !== 'search' && state.search && state.search.key) {
+      state.searchSnap = { key: state.search.key, html: content.innerHTML, y: window.scrollY,
+                           page: state.search.page, by: state.search.by };
+    }
+    const changed = state.view !== v;
+    state.view = v;
+    body.classList.remove('v-day', 'v-month', 'v-search', 'has-bar');
+    body.classList.add('v-' + v);
+    const inSearch = v === 'search';
+    if (inSearch) {
+      backLink.href = state.lastDay ? '#/d/' + state.lastDay : '#/';
+      backLink.setAttribute('aria-label', 'Torna al giorno');
+      backLink.title = 'Torna al giorno';
+    } else {
+      backLink.href = HOME;
+      backLink.setAttribute('aria-label', 'Torna alla home');
+      backLink.title = 'Torna alla home';
+      if (document.activeElement !== qInput) { qInput.value = ''; syncClear(); }
+      body.classList.remove('search-open');
+      searchToggle.setAttribute('aria-expanded', 'false');
+    }
+    sideToggle.innerHTML = ico(inSearch ? 'filters' : 'calendar', 20);
+    sideToggle.setAttribute('aria-label', inSearch ? 'Apri i filtri' : 'Apri il calendario');
+    if (changed) content.innerHTML = noticeCard('Caricamento…');
+  }
+
+  function renderSide() {
+    if (state.view === 'search') { renderFilters(); return; }
+    side.setAttribute('aria-label', 'Calendario e archivio');
+    $('#side-title').textContent = 'Calendario';
+    sideBody.innerHTML = calendarCard() + archiveCard() + statusCard();
+    state.sideMode = 'cal';
+  }
+
+  // ── Calendario di un mese ─────────────────────────────────────────────────
+  const heat = (n) => (n <= state.cuts[0] ? 1 : n <= state.cuts[1] ? 2 : 3);
+
+  function calendarCard() {
+    const ym = state.calYm;
+    const i = state.yms.indexOf(ym);
+    const [y, m] = ym.split('-').map(Number);
+    const lead = (new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 6) % 7;      // settimana da lunedì
     const daysIn = new Date(Date.UTC(y, m, 0)).getUTCDate();
-    const lead = (first.getUTCDay() + 6) % 7;               // settimana da lunedì
-    const byDay = new Map(mo.days.map((d) => [Number(d.day.slice(8, 10)), d]));
-    let g = '<div class="cal-grid">' + ['L', 'M', 'M', 'G', 'V', 'S', 'D'].map((w) => `<span class="cal-wd">${w}</span>`).join('');
-    for (let i = 0; i < lead; i++) g += '<span class="cal-d blank"></span>';
+    const mon = monthName(ym);
+    let cells = '<span></span>'.repeat(lead);
     for (let d = 1; d <= daysIn; d++) {
-      const info = byDay.get(d);
-      const day = `${mo.ym}-${pad(d)}`;
-      if (!info) { g += `<span class="cal-d none">${d}</span>`; continue; }
-      const cur = day === state.current ? ' cur' : '';
-      const pend = info.p ? ' pend' : '';
-      const title = `${fmtNum(info.n)} messaggi${info.v ? `, ${info.v} vocali` : ''}${info.p ? `, ${info.p} da trascrivere` : ''}`;
-      g += `<a class="cal-d l${level(info.n)}${cur}${pend}" href="#/d/${day}" title="${title}">${d}</a>`;
+      const day = `${ym}-${pad(d)}`;
+      const info = state.dayMap.get(day);
+      if (!info) { cells += `<span class="cd">${d}</span>`; continue; }
+      const sel = day === state.current;
+      const label = `${d} ${mon}: ${plural(info.n, 'messaggio', 'messaggi')}`
+        + (info.v ? `, ${plural(info.v, 'vocale', 'vocali')}` : '') + (info.p ? `, ${info.p} in coda` : '');
+      cells += `<a class="cd lv${heat(info.n)}${sel ? ' sel' : ''}" href="#/d/${day}" aria-label="${esc(label)}"`
+        + `${sel ? ' aria-current="date"' : ''}>${d}${info.p ? '<span class="pdot"></span>' : ''}</a>`;
     }
-    g += '</div>';
-    g += `<div class="cal-mfoot"><a href="#/m/${mo.ym}">Riepilogo del mese</a></div>`;
-    return g;
+    return `<section class="card cal" id="calcard" aria-labelledby="cal-title">
+      <div class="cal-head">
+        <button type="button" class="navbtn" data-cal="-1" aria-label="Mese precedente"${i <= 0 ? ' disabled' : ''}>${ico('chevL')}</button>
+        <h2 id="cal-title">${esc(ymLabel(ym))}</h2>
+        <button type="button" class="navbtn" data-cal="1" aria-label="Mese successivo"${i >= state.yms.length - 1 ? ' disabled' : ''}>${ico('chevR')}</button>
+      </div>
+      <div class="cal-wd" aria-hidden="true"><span>L</span><span>M</span><span>M</span><span>G</span><span>V</span><span>S</span><span>D</span></div>
+      <div class="cal-grid">${cells}</div>
+      <div class="cal-legend" aria-hidden="true">
+        <span class="legend-scale">Meno<i class="lv0"></i><i class="lv1"></i><i class="lv2"></i><i class="lv3"></i>Più</span>
+        ${state.anyPending ? '<span class="legend-pend"><i></i>vocali in coda</span>' : ''}
+      </div>
+    </section>`;
   }
 
-  calEl.addEventListener('click', (ev) => {
-    const btn = ev.target.closest('.cal-mhead');
-    if (!btn) return;
-    const ym = btn.dataset.ym;
-    if (state.openMonths.has(ym)) state.openMonths.delete(ym); else state.openMonths.add(ym);
-    renderCalendar();
-  });
-  calEl.addEventListener('click', (ev) => {
-    if (ev.target.closest('a') && window.matchMedia('(max-width: 900px)').matches) setSide(false);
-  });
-
-  function setSide(open) {
-    side.classList.toggle('open', open);
-    $('#cal-toggle').setAttribute('aria-expanded', String(open));
+  function moveCal(delta) {
+    const i = state.yms.indexOf(state.calYm) + delta;
+    if (i < 0 || i >= state.yms.length) return;
+    state.calYm = state.yms[i];
+    $('#calcard').outerHTML = calendarCard();
+    const btn = $(`#calcard [data-cal="${delta}"]`);
+    (btn && !btn.disabled ? btn : $(`#calcard [data-cal="${-delta}"]`)).focus();
   }
-  $('#cal-toggle').addEventListener('click', () => setSide(!side.classList.contains('open')));
+
+  // ── Archivio per mese (raggruppato per anno quando gli anni sono più d'uno) ─
+  function archiveCard() {
+    const months = state.data.months.slice().reverse();
+    const years = [...new Set(months.map((mo) => mo.ym.slice(0, 4)))];
+    const grouped = years.length > 1;
+    const row = (mo) => `<a href="#/m/${mo.ym}"${mo.ym === state.ctxYm ? ' aria-current="true"' : ''}>`
+      + `<span>${esc(grouped ? cap(monthName(mo.ym)) : ymLabel(mo.ym))}</span>`
+      + `<span class="n">${plural(mo.n, 'messaggio', 'messaggi')}</span></a>`;
+    let list;
+    if (!grouped) {
+      list = months.map(row).join('');
+    } else {
+      const ctxYear = (state.ctxYm || '').slice(0, 4) || years[0];
+      list = years.map((y) => {
+        const ms = months.filter((mo) => mo.ym.startsWith(y));
+        const tot = ms.reduce((s, mo) => s + mo.n, 0);
+        return `<details${y === ctxYear ? ' open' : ''}><summary>${ico('chevDown')}<span>${y}</span>`
+          + `<span class="n">${plural(tot, 'messaggio', 'messaggi')}</span></summary>${ms.map(row).join('')}</details>`;
+      }).join('');
+    }
+    return `<nav class="card arch" aria-labelledby="arch-title"><h2 class="label-caps" id="arch-title">Archivio</h2>${list}</nav>`;
+  }
+
+  // ── Stato dell'archivio ───────────────────────────────────────────────────
+  function syncInfo() {
+    const meta = state.data && state.data.meta;
+    if (!meta) return null;
+    const synced = meta.last_sync_at ? new Date(meta.last_sync_at) : null;
+    const ok = synced && !Number.isNaN(synced.getTime());
+    const stale = !ok || Date.now() - synced.getTime() > 36 * 3600 * 1000;
+    return { meta, synced: ok ? synced : null, level: meta.last_error ? 'err' : stale ? 'warn' : 'ok' };
+  }
+
+  function nextRun(meta, synced) {
+    const dt = String(meta.daily_time || '');
+    if (!synced || !/^\d{1,2}:\d{2}$/.test(dt)) return '';
+    const [h, m] = dt.split(':').map(Number);
+    const at = `${pad(h)}:${pad(m)}`;
+    const next = new Date(synced);
+    next.setHours(h, m, 0, 0);
+    if (next <= synced) next.setDate(next.getDate() + 1);
+    const now = new Date();
+    if (next <= now) return 'Il prossimo parte entro un’ora, se il Mac è acceso.';
+    const tomorrow = new Date(now);
+    tomorrow.setDate(now.getDate() + 1);
+    const when = localKey(next) === localKey(now) ? 'oggi'
+      : localKey(next) === localKey(tomorrow) ? 'domani'
+        : `il ${next.toLocaleDateString('it-IT', { day: 'numeric', month: 'long' })}`;
+    return `Il prossimo parte ${when} dopo le ${at}.`;
+  }
+
+  function renderSync() {
+    const el = $('#sync');
+    const s = syncInfo();
+    if (!s) {
+      el.className = 'sync warn';
+      el.innerHTML = '<span class="dot" aria-hidden="true"></span>In attesa del primo aggiornamento';
+      return;
+    }
+    const txt = s.level === 'err' ? 'Ultimo aggiornamento non riuscito'
+      : s.synced ? `Aggiornato ${relWhen(s.meta.last_sync_at)}` : 'Mai aggiornato';
+    el.className = 'sync ' + s.level;
+    el.title = s.level === 'warn' ? 'Nessun aggiornamento da più di un giorno' : '';
+    el.innerHTML = `<span class="dot" aria-hidden="true"></span>${esc(txt)}`;
+  }
+
+  function statusCard() {
+    const s = syncInfo();
+    if (!s) return '';
+    const t = s.meta.totals || {};
+    const title = { ok: 'Archivio aggiornato', warn: 'Aggiornamento in ritardo', err: 'Ultimo aggiornamento non riuscito' }[s.level];
+    let text = s.synced ? `Ultimo aggiornamento da Telegram ${relWhen(s.meta.last_sync_at)}.` : 'Nessun aggiornamento da Telegram finora.';
+    let extra = '';
+    if (s.level === 'err') {
+      extra = `<p class="small">${esc(String(s.meta.last_error).slice(0, 200))}</p><p>Si riprova da solo al prossimo giro.</p>`;
+    } else if (s.level === 'warn') {
+      text += ' Il Mac che lo aggiorna forse è spento: si rimette in pari appena si riaccende.';
+    } else {
+      const n = nextRun(s.meta, s.synced);
+      if (n) text += ' ' + n;
+    }
+    const nv = t.n_voice || 0;
+    const done = (t.t_done || 0) + (t.t_empty || 0);
+    let voices = '';
+    if (nv) {
+      const pct = Math.min(100, Math.floor((done / nv) * 100));
+      voices = `<div class="stat-row"><span>Vocali trascritti</span><b>${fmtNum(done)} di ${fmtNum(nv)}</b></div>
+        <div class="bar" role="progressbar" aria-label="Vocali trascritti" aria-valuemin="0" aria-valuemax="100"
+          aria-valuenow="${pct}" aria-valuetext="${fmtNum(done)} di ${fmtNum(nv)}"><div style="width: ${pct}%"></div></div>`;
+      const notes = [];
+      if (t.t_pending) notes.push(`${fmtNum(t.t_pending)} in coda: compaiono nella chat appena trascritti.`);
+      if (t.t_failed) notes.push(`${plural(t.t_failed, 'non riuscito', 'non riusciti')}.`);
+      if (notes.length) voices += `<p class="small">${notes.join(' ')}</p>`;
+    }
+    const ver = body.dataset.version ? `<p class="small">Trascrittore v${esc(body.dataset.version)}</p>` : '';
+    return `<section class="card stat ${s.level}" aria-labelledby="stat-title">
+      <div class="stat-title" id="stat-title">${ico(s.level === 'ok' ? 'check' : 'alert', 18)}${title}</div>
+      <p>${esc(text)}</p>${extra}${voices}${ver}
+    </section>`;
+  }
 
   // ── Messaggi ──────────────────────────────────────────────────────────────
   const KIND = {
-    voice: ['🎙', 'Vocale'], video_note: ['📹', 'Videomessaggio'], audio: ['🎵', 'Audio'],
-    photo: ['📷', 'Foto'], video: ['🎬', 'Video'], gif: ['🎞', 'GIF'], document: ['📎', 'File'],
-    poll: ['📊', 'Sondaggio'], location: ['📍', 'Posizione'], contact: ['👤', 'Contatto'],
-    dice: ['🎲', 'Dado'], other: ['✳️', 'Contenuto'],
+    voice: { icon: 'mic', label: 'Vocale' }, video_note: { icon: 'video', label: 'Videomessaggio' },
+    audio: { icon: 'music', label: 'Audio' }, photo: { icon: 'image', label: 'Foto' },
+    video: { icon: 'video', label: 'Video' }, gif: { icon: 'film', label: 'GIF' },
+    document: { icon: 'file', label: 'File' }, sticker: { icon: 'sticker', label: 'Sticker' },
+    poll: { icon: 'poll', label: 'Sondaggio' }, location: { icon: 'mapPin', label: 'Posizione' },
+    contact: { icon: 'user', label: 'Contatto' }, dice: { icon: 'dice', label: 'Dado' },
+    other: { icon: 'box', label: 'Contenuto' },
   };
+  const isVoice = (kind) => kind === 'voice' || kind === 'video_note';
+  const PARTS = [[0, 'Notte'], [6 * 3600, 'Mattina'], [12 * 3600, 'Pomeriggio'], [18 * 3600, 'Sera']];
+  const partOf = (t) => PARTS.reduce((p, [from, name]) => (t >= from ? name : p), PARTS[0][1]);
+  const pendingPill = `<span class="pill-pend">${ico('clock', 12, 2.5)}In coda per la trascrizione</span>`;
 
   function transcriptBlock(m) {
     switch (m.tstatus) {
-      case 'done': return `<div class="tr">${linkify(m.transcript || '')}</div>`;
-      case 'empty': return '<div class="tr muted">(nessun parlato riconoscibile)</div>';
-      case 'failed': return '<div class="tr warn">⚠️ Trascrizione non riuscita</div>';
-      default: return '<div class="tr muted">⏳ Trascrizione in arrivo…</div>';
+      case 'done': return `<p class="tr">${linkify(m.transcript || '')}</p>`;
+      case 'empty': return '<p class="tr muted">Nessun parlato riconoscibile.</p>';
+      case 'failed': return `<p class="tr fail">${ico('alert', 14)}Trascrizione non riuscita.</p>`;
+      default: return '<p class="tr muted">Il testo compare qui dopo il prossimo giro di trascrizione.</p>';
     }
   }
 
-  function mediaBlock(m) {
-    const x = m.extra || {};
+  // Ritorna l'HTML del contenuto non testuale; «tm» è l'orario da mostrare dentro il blocco
+  // (vuoto per il primo messaggio di un gruppo, che ha l'orario nell'intestazione).
+  function mediaBlock(m, tm) {
     const k = KIND[m.kind];
-    if (m.kind === 'voice' || m.kind === 'video_note') {
-      return `<div class="mtag">${k[0]} ${k[1]} · ${fmtDur(m.duration)}</div>` + transcriptBlock(m);
+    if (!k) return '';
+    const x = m.extra || {};
+    if (isVoice(m.kind)) {
+      const pending = !['done', 'empty', 'failed'].includes(m.tstatus);
+      return `<div class="voice"><div class="voice-head">
+          <span class="voice-ico" aria-hidden="true">${ico(k.icon, 15)}</span><b>${k.label} · ${fmtDur(m.duration)}</b>
+          ${pending ? pendingPill : ''}<span class="sp"></span>${tm}</div>${transcriptBlock(m)}</div>`;
     }
-    if (m.kind === 'sticker') return `<div class="sticker" title="Sticker">${esc(x.emoji || '🙂')}</div>`;
     if (m.kind === 'poll') {
       const opts = (x.options || []).map((o) => `<li>${esc(o)}</li>`).join('');
-      return `<div class="mtag">${k[0]} ${k[1]}</div><div class="poll"><b>${esc(x.question || '')}</b><ul>${opts}</ul></div>`;
+      return `<div class="voice poll"><div class="voice-head">
+          <span class="voice-ico" aria-hidden="true">${ico('poll', 15)}</span><b>Sondaggio</b><span class="sp"></span>${tm}</div>
+          ${x.question ? `<p class="poll-q">${esc(x.question)}</p>` : ''}${opts ? `<ul>${opts}</ul>` : ''}</div>`;
     }
-    if (m.kind === 'location') {
-      const label = [x.title, x.address].filter(Boolean).join(', ');
-      const map = (x.lat != null && x.lon != null)
-        ? ` · <a href="https://www.openstreetmap.org/?mlat=${encodeURIComponent(x.lat)}&amp;mlon=${encodeURIComponent(x.lon)}#map=16/${encodeURIComponent(x.lat)}/${encodeURIComponent(x.lon)}" target="_blank" rel="noopener noreferrer">mappa</a>` : '';
-      return `<div class="mtag">${k[0]} ${k[1]}${label ? ': ' + esc(label) : ''}${map}</div>`;
-    }
-    if (!k) return '';
     let detail = '';
-    if (m.kind === 'audio' && x.title) detail = ` «${esc(x.title)}»`;
-    else if ((m.kind === 'document' || m.kind === 'audio') && x.name) detail = ` «${esc(x.name)}»`;
-    else if (m.kind === 'contact' && x.name) detail = `: ${esc(x.name)}`;
-    else if (m.kind === 'dice') detail = ` ${esc(x.emoji || '')} ${esc(x.value ?? '')}`;
-    else if (m.kind === 'video' && m.duration) detail = ` · ${fmtDur(m.duration)}`;
-    else if (m.kind === 'other' && x.type) detail = ` (${esc(x.type)})`;
-    return `<div class="mtag">${k[0]} ${k[1]}${detail}</div>`;
-  }
-
-  function renderMsg(m, replies, showName) {
-    const time = m.time.slice(0, 5);
-    if (m.kind === 'service') {
-      return `<div class="msg svc" id="m${m.id}"><span>${esc(m.sender || '')} ${esc(m.text || '')}</span> <span class="time">${time}</span></div>`;
-    }
-    let inner = '';
-    if (m.reply_to) {
-      const r = replies[m.reply_to];
-      if (r) {
-        const snip = r.snip || (KIND[r.kind] ? KIND[r.kind][1] : '');
-        inner += `<a class="reply ${colorClass(r.sender_key)}" href="#/d/${r.day}/m${m.reply_to}"><b>${esc(r.sender)}</b> ${esc(snip)}</a>`;
-      } else {
-        inner += '<span class="reply muted">in risposta a un messaggio precedente</span>';
+    let link = '';
+    if (m.kind === 'location') {
+      detail = esc([x.title, x.address].filter(Boolean).join(', '));
+      if (x.lat != null && x.lon != null) {
+        const la = encodeURIComponent(x.lat), lo = encodeURIComponent(x.lon);
+        link = `<a href="https://www.openstreetmap.org/?mlat=${la}&amp;mlon=${lo}#map=16/${la}/${lo}" target="_blank" rel="noopener noreferrer">Apri la mappa</a>`;
       }
-    }
-    if (m.fwd) inner += `<div class="fwd">↪ Inoltrato da ${esc(m.fwd)}</div>`;
-    inner += mediaBlock(m);
-    if (m.text) inner += `<div class="txt">${linkify(m.text)}</div>`;
-    return `<div class="msg ${colorClass(m.sender_key)} k-${m.kind}${showName ? ' first' : ''}" id="m${m.id}">`
-      + (showName ? `<div class="who">${esc(m.sender || '?')}</div>` : '')
-      + `<div class="bubble">${inner}<span class="time" title="${esc(m.time)}">${time}${m.edited ? ' · modificato' : ''}</span></div></div>`;
+    } else if (m.kind === 'audio') {
+      const name = x.title || x.name;
+      detail = [name ? `«${esc(name)}»` : '', m.duration ? fmtDur(m.duration) : ''].filter(Boolean).join(' · ');
+    } else if (m.kind === 'document' && x.name) detail = `«${esc(x.name)}»`;
+    else if (m.kind === 'contact' && x.name) detail = esc(x.name);
+    else if (m.kind === 'dice') detail = `${esc(x.emoji || '')} ${esc(x.value ?? '')}`.trim();
+    else if (m.kind === 'video' && m.duration) detail = fmtDur(m.duration);
+    else if (m.kind === 'sticker' && x.emoji) detail = esc(x.emoji);
+    else if (m.kind === 'other' && x.type) detail = esc(x.type);
+    return `<div class="chip">${ico(k.icon)}<b>${k.label}</b>${detail ? `<span class="det">${detail}</span>` : ''}${link}${tm}</div>`;
   }
 
-  // ── Viste ─────────────────────────────────────────────────────────────────
-  function exportLinks(day) {
-    const ym = day.slice(0, 7);
-    const mo = state.data.months.find((x) => x.ym === ym);
-    const ml = mo ? cap(mo.label) : ym;
-    return `<div class="exports">
-      <span>Scarica il giorno</span> <a href="api/export.php?day=${day}&amp;format=txt">TXT</a>
-      <a href="api/export.php?day=${day}&amp;format=docx">Word</a>
-      <span class="sep">·</span>
-      <span>${esc(ml)}</span> <a href="api/export.php?month=${ym}&amp;format=txt">TXT</a>
-      <a href="api/export.php?month=${ym}&amp;format=md">MD</a>
-      <a href="api/export.php?month=${ym}&amp;format=docx">Word</a>
-    </div>`;
+  function replyQuote(m, replies) {
+    const r = replies[m.reply_to];
+    if (!r) {
+      return `<div class="quote">${ico('reply', 14)}<span class="q">In risposta a un messaggio precedente</span></div>`;
+    }
+    const snip = String(r.snip || (KIND[r.kind] ? KIND[r.kind].label : '')).replace(/\s+/g, ' ');
+    return `<a class="quote" href="#/d/${r.day}/m${m.reply_to}">${ico('reply', 14)}<span class="q">`
+      + `<span class="sr">In risposta a </span><span class="name ${colorClass(r.sender_key)}">${esc(r.sender || '?')}</span>`
+      + ` · ${esc(snip)}</span></a>`;
   }
 
-  async function showDay(day, focusId) {
-    state.view = 'day';
-    state.current = day;
-    state.openMonths.add(day.slice(0, 7));
-    renderCalendar();
-    loading();
-    let d;
-    try { d = await api('day.php', { d: day }); } catch (e) { content.innerHTML = errorCard(e.message); return; }
-    if (state.current !== day) return;               // nel frattempo si è cliccato altro
-    const st = d.stats || { n: 0, n_voice: 0, voice_secs: 0, n_pending: 0 };
-    const sub = [`${fmtNum(st.n)} messaggi`];
-    if (st.n_voice) sub.push(`${fmtNum(st.n_voice)} vocali (${fmtHours(st.voice_secs)})`);
-    if (st.n_pending) sub.push(`⏳ ${fmtNum(st.n_pending)} da trascrivere`);
-    let html = `<section class="card dayhead">
-      <a class="nav${d.prev ? '' : ' off'}" ${d.prev ? `href="#/d/${d.prev}"` : 'aria-disabled="true"'} title="Giorno precedente (←)" aria-label="Giorno precedente">‹</a>
-      <div class="dh-mid"><h2>${esc(cap(d.label))}</h2><div class="sub">${sub.join(' · ')}</div></div>
-      <a class="nav${d.next ? '' : ' off'}" ${d.next ? `href="#/d/${d.next}"` : 'aria-disabled="true"'} title="Giorno successivo (→)" aria-label="Giorno successivo">›</a>
-    </section>`;
-    if (!d.messages.length) {
-      html += '<section class="card notice">Nessun messaggio in questo giorno.</section>';
-      content.innerHTML = html;
-      state.prev = d.prev; state.next = d.next;
-      return;
-    }
-    html += exportLinks(day) + '<section class="card msgs">';
-    let prevKey = Symbol('none');
-    let prevT = -1e9;
-    for (const m of d.messages) {
+  function renderItem(m, replies, first) {
+    const tm = first ? '' : `<time class="t-in">${hm(m.time)}${m.edited ? ' · modificato' : ''}</time>`;
+    let h = '';
+    if (m.reply_to) h += replyQuote(m, replies);
+    if (m.fwd) h += `<div class="fwd">${ico('forward', 14)}Inoltrato da ${esc(m.fwd)}</div>`;
+    const media = mediaBlock(m, tm);
+    h += media;
+    if (m.text) h += `<p class="txt">${linkify(m.text)}${media ? '' : tm}</p>`;
+    else if (!media && tm) h += `<p class="txt">${tm}</p>`;
+    return `<div class="it" id="m${m.id}">${h}</div>`;
+  }
+
+  function serviceLine(m) {
+    const text = `${m.sender ? m.sender + ' ' : ''}${m.text || ''}`.trim();
+    const icon = /fissat/i.test(m.text || '') ? 'pin' : 'info';
+    return `<p class="svc it" id="m${m.id}">${ico(icon, 14)}<span>${esc(text)} · ${hm(m.time)}</span></p>`;
+  }
+
+  // Raggruppa i messaggi consecutivi della stessa persona (a meno di 10 minuti l'uno dall'altro)
+  // sotto un'unica intestazione, con i separatori notte / mattina / pomeriggio / sera.
+  function renderMessages(msgs, replies) {
+    let html = '';
+    let part = null;
+    let grp = null;
+    const close = () => { if (grp) html += '</div></article>'; grp = null; };
+    for (const m of msgs) {
       const t = secsOf(m.time);
-      const showName = m.kind !== 'service' && (m.sender_key !== prevKey || t - prevT > 600);
-      html += renderMsg(m, d.replies || {}, showName);
-      prevKey = m.kind === 'service' ? Symbol('svc') : m.sender_key;
-      prevT = t;
+      const p = partOf(t);
+      if (p !== part) { close(); html += `<h2 class="tod">${p}</h2>`; part = p; }
+      if (m.kind === 'service') { close(); html += serviceLine(m); continue; }
+      const hasKey = m.sender_key !== null && m.sender_key !== undefined;
+      const same = grp && (hasKey ? grp.key === m.sender_key : grp.key == null && grp.sender === m.sender)
+        && t - grp.t <= 600;
+      if (same) {
+        html += renderItem(m, replies, false);
+      } else {
+        close();
+        const cc = colorClass(m.sender_key);
+        html += `<article class="grp"><span class="av ${cc}" aria-hidden="true">${esc(initial(m.sender))}</span>`
+          + `<div class="grp-body"><div class="grp-head"><span class="name ${cc}">${esc(m.sender || 'Sconosciuto')}</span>`
+          + `<time>${hm(m.time)}${m.edited ? ' · modificato' : ''}</time></div>`
+          + renderItem(m, replies, true);
+      }
+      grp = { key: m.sender_key, sender: m.sender, t };
     }
-    html += '</section>';
+    close();
+    return html;
+  }
+
+  // ── Intestazione di giorno e mese ─────────────────────────────────────────
+  function headCard(o) {
+    const nav = (href, cls, label, icon) => (href
+      ? `<a class="btn-icon ${cls}" href="${href}" aria-label="${label}" title="${label}">${ico(icon, 18)}</a>`
+      : `<span class="btn-icon ${cls} off" aria-hidden="true">${ico(icon, 18)}</span>`);
+    const acts = o.actions.map((a) => `<a class="btn${a.primary ? ' primary' : ''}" href="${esc(a.href)}">${ico(a.icon)}${a.label}</a>`).join('');
+    return `<section class="card dayhead" aria-labelledby="view-title">
+      <div class="dh-nav">${nav(o.prev, 'prev', o.prevLabel, 'chevL')}${nav(o.next, 'next', o.nextLabel, 'chevR')}</div>
+      <div class="dh-title"><h1 id="view-title">${esc(o.title)}</h1><p>${o.sub}</p></div>
+      ${acts ? `<div class="dh-actions">${acts}</div>` : ''}
+    </section>`;
+  }
+
+  function statsLine(n, nVoice, secs, nPending) {
+    const sub = [plural(n, 'messaggio', 'messaggi')];
+    if (nVoice) sub.push(plural(nVoice, 'vocale', 'vocali'), `${fmtAudio(secs)}<span class="dsk"> di audio</span>`);
+    if (nPending) sub.push(`${fmtNum(nPending)} in coda`);
+    return sub.join(' · ');
+  }
+
+  // ── Vista: un giorno ──────────────────────────────────────────────────────
+  async function showDay(day, focusId) {
+    const seq = ++state.seq;
+    enterView('day');
+    state.current = day;
+    state.ctxYm = state.calYm = day.slice(0, 7);
+    state.lastDay = day;
+    state.prev = state.next = null;
+    renderSide();
+    busy(true);
+    let d;
+    try { d = await api('day.php', { d: day }); } catch (e) { if (seq === state.seq) showError(e.message); return; }
+    if (seq !== state.seq) return;                   // nel frattempo si è aperto altro
+    state.prev = d.prev;
+    state.next = d.next;
+    const st = d.stats || { n: 0, n_voice: 0, voice_secs: 0, n_pending: 0 };
+    const has = d.messages.length > 0;
+    let html = headCard({
+      prev: d.prev && `#/d/${d.prev}`, prevLabel: 'Giorno precedente',
+      next: d.next && `#/d/${d.next}`, nextLabel: 'Giorno successivo',
+      title: cap(d.label), sub: statsLine(st.n, st.n_voice, st.voice_secs, st.n_pending),
+      actions: has ? [
+        { label: 'Testo', href: `api/export.php?day=${day}&format=txt`, icon: 'download' },
+        { label: 'Scarica in Word', href: `api/export.php?day=${day}&format=docx`, icon: 'fileText', primary: true },
+      ] : [],
+    });
+    if (has) {
+      html += `<section class="card msgs" aria-label="Messaggi del giorno">${renderMessages(d.messages, d.replies || {})}</section>`
+        + '<p class="keys"><kbd>←</kbd> <kbd>→</kbd> giorno precedente o successivo · <kbd>/</kbd> cerca</p>';
+    } else {
+      html += noticeCard('Nessun messaggio in questo giorno.');
+    }
     content.innerHTML = html;
-    state.prev = d.prev; state.next = d.next;
+    body.classList.toggle('has-bar', has);
+    busy(false);
+    document.title = `${cap(d.label)} · Trascrittore`;
     const target = focusId ? document.getElementById('m' + focusId) : null;
     if (target) {
       target.classList.add('focus');
@@ -243,118 +508,403 @@
     }
   }
 
+  // ── Vista: riepilogo di un mese ───────────────────────────────────────────
   function showMonth(ym) {
-    state.view = 'month';
-    const mo = state.data.months.find((x) => x.ym === ym);
-    state.openMonths.add(ym);
+    state.seq++;
+    enterView('month');
     state.current = null;
-    renderCalendar();
-    if (!mo) { content.innerHTML = '<section class="card notice">Nessun messaggio in questo mese.</section>'; return; }
-    const rows = mo.days.map((d) => `<tr>
-        <td><a href="#/d/${d.day}">${esc(cap(fmtDayShort(d.day)))}</a></td>
-        <td class="num">${fmtNum(d.n)}</td><td class="num">${d.v ? fmtNum(d.v) : ''}</td>
-        <td class="num">${d.p ? '⏳ ' + fmtNum(d.p) : ''}</td></tr>`).join('');
-    content.innerHTML = `<section class="card dayhead"><div class="dh-mid"><h2>${esc(cap(mo.label))}</h2>
-      <div class="sub">${fmtNum(mo.n)} messaggi · ${fmtNum(mo.n_voice)} vocali (${fmtHours(mo.voice_secs)})${mo.n_pending ? ` · ⏳ ${fmtNum(mo.n_pending)} da trascrivere` : ''}</div></div></section>
-      <div class="exports"><span>Scarica il mese</span>
-        <a href="api/export.php?month=${ym}&amp;format=txt">TXT</a>
-        <a href="api/export.php?month=${ym}&amp;format=md">MD</a>
-        <a href="api/export.php?month=${ym}&amp;format=docx">Word</a></div>
-      <section class="card"><table class="mtable"><thead><tr><th>Giorno</th><th class="num">Messaggi</th>
-        <th class="num">Vocali</th><th class="num">In coda</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+    state.ctxYm = state.calYm = ym;
+    const i = state.yms.indexOf(ym);
+    state.prev = i > 0 ? state.yms[i - 1] : null;
+    state.next = i >= 0 && i < state.yms.length - 1 ? state.yms[i + 1] : null;
+    renderSide();
+    busy(false);
+    const mo = state.monthMap.get(ym);
+    const head = {
+      prev: state.prev && `#/m/${state.prev}`, prevLabel: 'Mese precedente',
+      next: state.next && `#/m/${state.next}`, nextLabel: 'Mese successivo',
+      title: ymLabel(ym), sub: mo ? statsLine(mo.n, mo.n_voice, mo.voice_secs, mo.n_pending) : 'Nessun messaggio',
+      actions: mo ? [
+        { label: 'Testo', href: `api/export.php?month=${ym}&format=txt`, icon: 'download' },
+        { label: 'Markdown', href: `api/export.php?month=${ym}&format=md`, icon: 'download' },
+        { label: '<span><span class="dsk">Scarica in </span>Word</span>', href: `api/export.php?month=${ym}&format=docx`, icon: 'fileText', primary: true },
+      ] : [],
+    };
+    document.title = `${ymLabel(ym)} · Trascrittore`;
+    if (!mo) {
+      content.innerHTML = headCard(head) + noticeCard('Nessun messaggio in questo mese.');
+      window.scrollTo(0, 0);
+      return;
+    }
+    const anyP = mo.days.some((d) => d.p);
+    const rows = mo.days.map((d) => `<tr><td><a href="#/d/${d.day}">${esc(fmtDayRow(d.day))}</a></td>`
+      + `<td class="num">${fmtNum(d.n)}</td><td class="num">${d.v ? fmtNum(d.v) : '–'}</td>`
+      + (anyP ? `<td class="num${d.p ? ' pend' : ''}">${d.p ? fmtNum(d.p) : ''}</td>` : '') + '</tr>').join('');
+    content.innerHTML = headCard(head)
+      + `<section class="card tablewrap"><table class="mtable"><caption class="sr">Giorni di ${esc(ymLabel(ym))}</caption>
+        <thead><tr><th scope="col">Giorno</th><th scope="col" class="num">Messaggi</th><th scope="col" class="num">Vocali</th>
+        ${anyP ? '<th scope="col" class="num">In coda</th>' : ''}</tr></thead><tbody>${rows}</tbody></table></section>`
+      + '<p class="keys"><kbd>←</kbd> <kbd>→</kbd> mese precedente o successivo · <kbd>/</kbd> cerca</p>';
+    body.classList.add('has-bar');
     window.scrollTo(0, 0);
   }
 
-  async function showSearch(q, page = 0) {
-    state.view = 'search';
-    state.current = null;
-    $('#q').value = q;
-    if (page === 0) loading('Ricerca…');
-    let r;
-    try { r = await api('search.php', { q, page }); } catch (e) { content.innerHTML = errorCard(e.message); return; }
-    const items = r.results.map((x) => `<li><a class="res ${colorClass(x.sender_key)}" href="#/d/${x.day}/m${x.id}">
-        <div class="rmeta">${esc(cap(fmtDayShort(x.day)))} · ${x.time.slice(0, 5)} · <b>${esc(x.sender || '')}</b>${KIND[x.kind] ? ' · ' + KIND[x.kind][0] : ''}</div>
-        <div class="rsnip">${x.html}</div></a></li>`).join('');
-    const more = r.more ? `<button type="button" class="btn more" data-page="${page + 1}">Altri risultati</button>` : '';
-    if (page === 0) {
-      content.innerHTML = `<section class="card dayhead"><div class="dh-mid"><h2>Ricerca: «${esc(q)}»</h2>
-        <div class="sub">${r.total ? fmtNum(r.total) + (r.total === 1 ? ' messaggio trovato' : ' messaggi trovati') : 'Nessun risultato'} · i più recenti per primi</div></div></section>
-        ${r.total ? `<section class="card"><ol class="results">${items}</ol>${more}</section>` : ''}`;
-      window.scrollTo(0, 0);
-    } else {
-      const list = $('.results', content);
-      list.insertAdjacentHTML('beforeend', items);
-      const btn = $('.more', content);
-      if (btn) btn.remove();
-      if (more) list.insertAdjacentHTML('afterend', more);
-    }
+  // ── Vista: ricerca ────────────────────────────────────────────────────────
+  // Indirizzo: #/s/<parole>?k=voice&w=0,2&from=2025-04-01&to=2025-06-30&o=asc
+  function parseSearch(raw) {
+    const qi = raw.indexOf('?');
+    let q = qi >= 0 ? raw.slice(0, qi) : raw;
+    try { q = decodeURIComponent(q); } catch { /* lascia com'è */ }
+    const p = new URLSearchParams(qi >= 0 ? raw.slice(qi + 1) : '');
+    const w = p.get('w') || '';
+    return {
+      q: q.trim(),
+      f: {
+        k: ['text', 'voice'].includes(p.get('k')) ? p.get('k') : 'all',
+        w: w === 'none' || /^\d{1,6}(,\d{1,6})*$/.test(w) ? w : '',
+        from: validDay(p.get('from')), to: validDay(p.get('to')),
+        o: p.get('o') === 'asc' ? 'asc' : 'desc',
+      },
+    };
   }
 
-  content.addEventListener('click', (ev) => {
-    const btn = ev.target.closest('.more');
-    if (btn) showSearch($('#q').value.trim(), Number(btn.dataset.page));
-  });
+  function searchHash(q, f) {
+    const p = new URLSearchParams();
+    if (f.k !== 'all') p.set('k', f.k);
+    if (f.w) p.set('w', f.w);
+    if (f.from) p.set('from', f.from);
+    if (f.to) p.set('to', f.to);
+    if (f.o === 'asc') p.set('o', 'asc');
+    const s = p.toString().replace(/%2C/g, ',');
+    return '#/s/' + encodeURIComponent(q) + (s ? '?' + s : '');
+  }
 
-  $('#search-form').addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    const q = $('#q').value.trim();
-    if (q.length >= 2) location.hash = '#/s/' + encodeURIComponent(q);
-  });
+  function searchParams(q, f, page) {
+    const p = { q, page };
+    if (f.k !== 'all') p.k = f.k;
+    if (f.w && f.w !== 'none') p.w = f.w;
+    if (f.from) p.from = f.from;
+    if (f.to) p.to = f.to;
+    if (f.o === 'asc') p.o = 'asc';
+    return p;
+  }
 
+  const filtersActive = (f) => f.k !== 'all' || !!f.w || !!f.from || !!f.to;
+
+  function applyFilter(patch) {
+    const s = state.search;
+    if (!s) return;
+    location.hash = searchHash(s.q, { ...s.f, ...patch });
+  }
+
+  function renderFilters() {
+    const f = state.search.f;
+    if (state.sideMode !== 'search') {
+      side.setAttribute('aria-label', 'Filtri della ricerca');
+      $('#side-title').textContent = 'Filtri';
+      const first = state.days[0].day;
+      const last = state.days[state.days.length - 1].day;
+      const people = (state.data.senders || []).map((p) => `<label class="person">
+          <input type="checkbox" value="${p.key}" checked>
+          <span class="av ${colorClass(p.key)}" aria-hidden="true">${esc(initial(p.name))}</span>
+          <span class="pname">${esc(p.name)}</span><span class="cnt" data-key="${p.key}"></span></label>`).join('');
+      sideBody.innerHTML = `<section class="card filters" aria-label="Filtri della ricerca">
+        <div><h2 class="label-caps" id="f-kind">Tipo</h2>
+          <div class="seg" role="group" aria-labelledby="f-kind">
+            <button type="button" data-k="all">Tutto</button><button type="button" data-k="text">Testi</button><button type="button" data-k="voice">Vocali</button>
+          </div></div>
+        ${people ? `<fieldset class="people"><legend class="label-caps">Persone</legend>${people}</fieldset>` : ''}
+        <div class="period"><h2 class="label-caps">Periodo</h2>
+          <label for="f-from">Dal</label><input id="f-from" type="date" min="${first}" max="${last}">
+          <label for="f-to">Al</label><input id="f-to" type="date" min="${first}" max="${last}">
+        </div>
+        <button type="button" class="linkbtn" id="f-reset">Azzera i filtri</button>
+      </section>`;
+      state.sideMode = 'search';
+    }
+    $$('.seg button', sideBody).forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.k === f.k)));
+    const sel = f.w === 'none' ? new Set() : f.w ? new Set(f.w.split(',')) : null;
+    $$('.person input', sideBody).forEach((i) => { i.checked = !sel || sel.has(i.value); });
+    const fromEl = $('#f-from');
+    const toEl = $('#f-to');
+    if (document.activeElement !== fromEl) fromEl.value = f.from;
+    if (document.activeElement !== toEl) toEl.value = f.to;
+    $('#f-reset').hidden = !filtersActive(f);
+  }
+
+  function updateCounts(by) {
+    $$('.cnt', sideBody).forEach((el) => {
+      const n = by[el.dataset.key] || 0;
+      el.innerHTML = `${fmtNum(n)}<span class="sr"> ${n === 1 ? 'risultato' : 'risultati'}</span>`;
+    });
+  }
+
+  function searchHead(q, f, total) {
+    const where = f.k === 'text' ? 'Solo nei messaggi scritti' : f.k === 'voice' ? 'Solo nei vocali trascritti'
+      : 'Nei messaggi scritti e nei vocali trascritti';
+    const title = total ? `${plural(total, 'risultato', 'risultati')} per «${esc(q)}»` : `Nessun risultato per «${esc(q)}»`;
+    return `<div class="shead"><div><h1 id="view-title">${title}</h1>
+        <p>${where} · ${f.o === 'asc' ? 'prima i più vecchi' : 'prima i più recenti'}</p></div>
+      <label class="sort">Ordina<select id="s-order">
+        <option value="desc"${f.o !== 'asc' ? ' selected' : ''}>Più recenti</option>
+        <option value="asc"${f.o === 'asc' ? ' selected' : ''}>Più vecchi</option></select></label></div>`;
+  }
+
+  function resultRow(x) {
+    const cc = colorClass(x.sender_key);
+    const k = KIND[x.kind];
+    const chip = !k ? '' : `<span class="kchip">${ico(k.icon, 12)}${k.label}${isVoice(x.kind) ? ' ' + fmtDur(x.duration) : ''}</span>`;
+    return `<a class="res" href="#/d/${x.day}/m${x.id}">
+      <span class="av ${cc}" aria-hidden="true">${esc(initial(x.sender))}</span>
+      <span class="res-body"><span class="res-head"><span class="name ${cc}">${esc(x.sender || '?')}</span>
+        <time>${hm(x.time)}</time>${chip}</span><span class="res-snip">${x.html}</span></span></a>`;
+  }
+
+  function groupByDay(results) {
+    const out = [];
+    for (const x of results) {
+      const g = out[out.length - 1];
+      if (g && g.day === x.day) g.items.push(x); else out.push({ day: x.day, items: [x] });
+    }
+    return out;
+  }
+
+  const dayCard = (g) => `<section class="card rday" data-day="${g.day}" aria-label="${esc(fmtDayLong(g.day))}">
+      <div class="rday-head"><h2>${esc(fmtDayLong(g.day))}</h2><a href="#/d/${g.day}">Apri il giorno</a></div>
+      ${g.items.map(resultRow).join('')}</section>`;
+  const moreButton = () => '<button type="button" class="btn more" id="more">Mostra altri risultati</button>';
+
+  async function showSearch(q, f) {
+    const seq = ++state.seq;
+    enterView('search');
+    state.current = null;
+    const key = searchHash(q, f);
+    state.search = { q, f, page: 0, key, by: {} };
+    qInput.value = q;
+    syncClear();
+    renderFilters();
+    document.title = `${q} · Ricerca · Trascrittore`;
+    const snap = state.searchSnap;
+    state.searchSnap = null;
+    if (snap && snap.key === key) {                  // ritorno dai risultati: stessa pagina, stesso punto
+      state.search.page = snap.page;
+      state.search.by = snap.by;
+      updateCounts(snap.by || {});
+      content.innerHTML = snap.html;
+      busy(false);
+      window.scrollTo(0, snap.y);
+      return;
+    }
+    if (q.length < 2) { busy(false); content.innerHTML = noticeCard('Scrivi almeno due lettere per cercare.'); return; }
+    busy(true);
+    let r;
+    try { r = await api('search.php', searchParams(q, f, 0)); } catch (e) { if (seq === state.seq) showError(e.message); return; }
+    if (seq !== state.seq) return;
+    state.search.by = r.by_sender || {};
+    updateCounts(state.search.by);
+    let html;
+    if (f.w === 'none') {
+      html = searchHead(q, f, 0) + noticeCard('Nessuna persona selezionata: scegline almeno una nei filtri.');
+    } else if (!r.total) {
+      html = searchHead(q, f, 0) + `<section class="card notice"><p>Prova con parole diverse o più corte.</p>`
+        + (filtersActive(f) ? '<p><button type="button" class="btn" data-reset>Azzera i filtri</button></p>' : '') + '</section>';
+    } else {
+      html = searchHead(q, f, r.total) + groupByDay(r.results).map(dayCard).join('') + (r.more ? moreButton() : '');
+    }
+    content.innerHTML = html;
+    busy(false);
+    window.scrollTo(0, 0);
+  }
+
+  async function loadMore(btn) {
+    const s = state.search;
+    if (!s || btn.disabled) return;
+    const seq = state.seq;
+    btn.disabled = true;
+    btn.textContent = 'Caricamento…';
+    let r;
+    try { r = await api('search.php', searchParams(s.q, s.f, s.page + 1)); } catch (e) {
+      btn.disabled = false;
+      btn.textContent = 'Riprova';
+      return;
+    }
+    if (seq !== state.seq) return;
+    s.page += 1;
+    const before = $$('.res', content).length;
+    const groups = groupByDay(r.results);
+    const lastCard = $$('.rday', content).pop();
+    if (groups.length && lastCard && lastCard.dataset.day === groups[0].day) {
+      lastCard.insertAdjacentHTML('beforeend', groups.shift().items.map(resultRow).join(''));
+    }
+    btn.insertAdjacentHTML('beforebegin', groups.map(dayCard).join(''));
+    if (r.more) { btn.disabled = false; btn.textContent = 'Mostra altri risultati'; } else { btn.remove(); }
+    const firstNew = $$('.res', content)[before];
+    if (firstNew) firstNew.focus({ preventScroll: true });
+  }
+
+  // ── Archivio vuoto ────────────────────────────────────────────────────────
   function renderEmpty() {
-    content.innerHTML = `<section class="card notice">
-      <h2>Archivio non ancora pubblicato</h2>
+    enterView('day');
+    body.classList.add('is-empty');
+    sideBody.innerHTML = '';
+    content.innerHTML = `<section class="card notice"><h2>Archivio non ancora pubblicato</h2>
       <p>La prima sincronizzazione della chat parte dal Mac: appena i primi messaggi sono stati letti
       da Telegram compaiono qui, e i vocali si riempiono man mano che vengono trascritti.</p></section>`;
   }
 
-  function renderStatus(meta) {
-    if (!meta) { statusEl.textContent = 'Archivio non ancora pubblicato.'; return; }
-    const t = meta.totals || {};
-    const synced = meta.last_sync_at ? new Date(meta.last_sync_at) : null;
-    const stale = !synced || Date.now() - synced.getTime() > 36 * 3600 * 1000;
-    const parts = [`Aggiornato il ${fmtWhen(meta.last_sync_at)}`, `${fmtNum(t.n)} messaggi`,
-      `${fmtNum(t.n_voice)} vocali (${fmtNum(t.t_done)} trascritti${t.t_pending ? `, ${fmtNum(t.t_pending)} in coda` : ''})`];
-    let warn = '';
-    if (meta.last_error) warn = `⚠️ Ultimo aggiornamento non riuscito: ${meta.last_error}`;
-    else if (stale) warn = '⚠️ Nessun aggiornamento da più di un giorno: il Mac è stato spento?';
-    statusEl.className = 'status' + (warn ? ' warn' : '');
-    statusEl.innerHTML = (warn ? `<div>${esc(warn)}</div>` : '') + `<div>${esc(parts.join(' · '))}</div>`;
+  // ── Pannello laterale sul telefono ────────────────────────────────────────
+  function openSide() {
+    side.classList.add('open');
+    $('#backdrop').hidden = false;
+    sideToggle.setAttribute('aria-expanded', 'true');
+    $('#topbar').inert = true;
+    content.inert = true;
+    body.classList.add('noscroll');
+    $('#side-close').focus();
   }
+
+  function closeSide(focus = 'toggle') {
+    if (!side.classList.contains('open')) return;
+    side.classList.remove('open');
+    $('#backdrop').hidden = true;
+    sideToggle.setAttribute('aria-expanded', 'false');
+    $('#topbar').inert = false;
+    content.inert = false;
+    body.classList.remove('noscroll');
+    if (focus === 'toggle') sideToggle.focus();
+    else if (focus === 'content') content.focus({ preventScroll: true });
+  }
+
+  sideToggle.addEventListener('click', () => (side.classList.contains('open') ? closeSide() : openSide()));
+  $('#side-close').addEventListener('click', () => closeSide());
+  $('#backdrop').addEventListener('click', () => closeSide());
+  mqMobile.addEventListener('change', () => closeSide(null));
+
+  sideBody.addEventListener('click', (ev) => {
+    const nav = ev.target.closest('[data-cal]');
+    if (nav) { moveCal(Number(nav.dataset.cal)); return; }
+    const seg = ev.target.closest('.seg button');
+    if (seg) { applyFilter({ k: seg.dataset.k }); return; }
+    if (ev.target.closest('#f-reset')) { applyFilter(NO_FILTERS); return; }
+    if (ev.target.closest('a') && side.classList.contains('open')) closeSide('content');
+  });
+
+  sideBody.addEventListener('change', (ev) => {
+    const el = ev.target;
+    if (el.matches('.person input')) {
+      const boxes = $$('.person input', sideBody);
+      const on = boxes.filter((b) => b.checked).map((b) => b.value);
+      applyFilter({ w: on.length === boxes.length ? '' : on.length ? on.join(',') : 'none' });
+    } else if (el.id === 'f-from') {
+      applyFilter({ from: validDay(el.value) });
+    } else if (el.id === 'f-to') {
+      applyFilter({ to: validDay(el.value) });
+    }
+  });
+
+  content.addEventListener('click', (ev) => {
+    const more = ev.target.closest('#more');
+    if (more) { loadMore(more); return; }
+    if (ev.target.closest('[data-reset]')) applyFilter(NO_FILTERS);
+  });
+
+  content.addEventListener('change', (ev) => {
+    if (ev.target.id === 's-order') applyFilter({ o: ev.target.value === 'asc' ? 'asc' : 'desc' });
+  });
+
+  // ── Campo di ricerca ──────────────────────────────────────────────────────
+  function syncClear() {
+    const has = qInput.value.length > 0;
+    $('#q-clear').hidden = !has;
+    searchForm.classList.toggle('has-value', has);
+  }
+
+  qInput.addEventListener('input', syncClear);
+  $('#q-clear').addEventListener('click', () => { qInput.value = ''; syncClear(); qInput.focus(); });
+
+  searchToggle.addEventListener('click', () => {
+    const open = !body.classList.contains('search-open');
+    body.classList.toggle('search-open', open);
+    searchToggle.setAttribute('aria-expanded', String(open));
+    if (open) qInput.focus();
+  });
+
+  searchForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const q = qInput.value.trim();
+    if (q.length < 2 || !state.days.length) { qInput.focus(); return; }
+    // una nuova ricerca dalla vista ricerca tiene i filtri; da un'altra vista parte pulita
+    const keep = state.view === 'search' && state.search;
+    const f = keep ? state.search.f : { ...NO_FILTERS, o: state.search ? state.search.f.o : 'desc' };
+    location.hash = searchHash(q, f);
+    if (mqMobile.matches) qInput.blur();
+  });
 
   // ── Navigazione ───────────────────────────────────────────────────────────
   function route() {
-    const h = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
+    const raw = location.hash.replace(/^#\/?/, '');
     let m;
-    if ((m = h.match(/^d\/(\d{4}-\d{2}-\d{2})(?:\/m(\d+))?$/))) return showDay(m[1], m[2] ? Number(m[2]) : null);
-    if ((m = h.match(/^m\/(\d{4}-\d{2})$/))) return showMonth(m[1]);
-    if ((m = h.match(/^s\/(.+)$/s))) return showSearch(m[1]);
-    const last = state.days[state.days.length - 1];
-    if (!last) return renderEmpty();
-    history.replaceState(null, '', '#/d/' + last.day);
-    return showDay(last.day);
+    if ((m = raw.match(/^d\/(\d{4}-\d{2}-\d{2})(?:\/m(\d+))?$/))) return showDay(m[1], m[2] ? Number(m[2]) : null);
+    if ((m = raw.match(/^m\/(\d{4}-\d{2})$/))) return showMonth(m[1]);
+    if (raw.startsWith('s/')) {
+      const { q, f } = parseSearch(raw.slice(2));
+      if (q) return showSearch(q, f);
+    }
+    const last = state.lastDay || state.days[state.days.length - 1].day;
+    history.replaceState(null, '', '#/d/' + last);
+    return showDay(last);
   }
-  window.addEventListener('hashchange', route);
 
   document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && side.classList.contains('open')) { closeSide(); return; }
     if (ev.target.closest('input, textarea, select') || ev.metaKey || ev.ctrlKey || ev.altKey) return;
-    if (ev.key === '/') { ev.preventDefault(); $('#q').focus(); return; }
-    if (state.view !== 'day') return;
-    if (ev.key === 'ArrowLeft' && state.prev) location.hash = '#/d/' + state.prev;
-    if (ev.key === 'ArrowRight' && state.next) location.hash = '#/d/' + state.next;
+    if (ev.key === '/' && state.days.length) {
+      ev.preventDefault();
+      if (mqMobile.matches) body.classList.add('search-open');
+      qInput.focus();
+      qInput.select();
+      return;
+    }
+    if ((ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') && (state.view === 'day' || state.view === 'month')) {
+      const target = ev.key === 'ArrowLeft' ? state.prev : state.next;
+      if (target) location.hash = (state.view === 'day' ? '#/d/' : '#/m/') + target;
+    }
   });
+
+  // ── Avvio ─────────────────────────────────────────────────────────────────
+  function ymRange(a, b) {
+    const out = [];
+    let [y, m] = a.split('-').map(Number);
+    const [by, bm] = b.split('-').map(Number);
+    while (y < by || (y === by && m <= bm)) {
+      out.push(`${y}-${pad(m)}`);
+      m += 1;
+      if (m > 12) { m = 1; y += 1; }
+    }
+    return out;
+  }
 
   async function init() {
     try {
       state.data = await api('calendar.php');
     } catch (e) {
-      content.innerHTML = errorCard(e.message);
+      showError(e.message);
       return;
     }
-    if (state.data.empty) { renderEmpty(); renderStatus(null); return; }
-    $('#chat-name').textContent = state.data.meta.chat_title || '';
-    state.days = state.data.months.flatMap((mo) => mo.days);
-    renderStatus(state.data.meta);
+    const data = state.data;
+    renderSync();
+    if (data.empty || !data.months.length) { renderEmpty(); return; }
+    const title = (data.meta && data.meta.chat_title) || '';
+    $('#chat-name').textContent = title;
+    $('.slash').hidden = !title;
+    state.days = data.months.flatMap((mo) => mo.days);
+    state.dayMap = new Map(state.days.map((d) => [d.day, d]));
+    state.monthMap = new Map(data.months.map((mo) => [mo.ym, mo]));
+    state.yms = ymRange(data.months[0].ym, data.months[data.months.length - 1].ym);
+    const counts = state.days.map((d) => d.n).sort((a, b) => a - b);
+    state.cuts = [counts[Math.floor(counts.length / 3)] || 0, counts[Math.floor((counts.length * 2) / 3)] || 0];
+    state.anyPending = state.days.some((d) => d.p > 0);
+    window.addEventListener('hashchange', route);
     route();
   }
 

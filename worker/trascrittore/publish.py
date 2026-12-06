@@ -119,6 +119,7 @@ def build(conn: sqlite3.Connection, cfg: dict, out: Path = C.PUBLISH_PATH) -> di
             "chat_title": D.meta_get(conn, "chat_title") or cfg["telegram"].get("chat_title") or "",
             "start_date": cfg.get("start_date"),
             "timezone": cfg.get("timezone"),
+            "daily_time": cfg.get("daily_time"),
             "last_sync_at": D.meta_get(conn, "last_sync_at"),
             "last_error": D.meta_get(conn, "last_error"),
             "last_error_at": D.meta_get(conn, "last_error_at"),

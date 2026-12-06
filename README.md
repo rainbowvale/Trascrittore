@@ -7,8 +7,9 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
 - Archivio a partire dal **1° aprile 2025**.
 - Testi, vocali e videomessaggi trascritti, più foto, sticker, sondaggi ecc. come segnaposto.
 - Gira da solo ogni giorno e recupera i giorni persi se il Mac era spento.
-- Nella web-app: calendario, lettura giorno per giorno, ricerca nei testi e nei vocali,
-  export del giorno o del mese in TXT, Markdown o Word.
+- Nella web-app: calendario, lettura giorno per giorno, ricerca nei testi e nei vocali
+  (con filtri per tipo, persone e periodo), export del giorno o del mese in TXT, Markdown
+  o Word. Si usa anche dal telefono.
 
 > **Il repository è pubblico.** Qui c'è solo il codice. Chat, trascrizioni, vocali,
 > sessione Telegram, credenziali e dati del server restano sul Mac, in file esclusi da git
@@ -42,7 +43,8 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
 
 Il job di launchd parte ogni ora e al login. Se il Mac dormiva o era spento, recupera al
 risveglio o all'accensione. Mentre lavora tiene il Mac sveglio (`caffeinate`). Se qualcosa
-non va arriva una notifica di macOS e la web-app mostra un avviso in fondo alla pagina.
+non va arriva una notifica di macOS e la web-app lo segnala in alto e nel riquadro sullo stato
+dell'archivio.
 
 ## Installazione (una volta sola)
 
