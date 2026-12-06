@@ -41,7 +41,8 @@ CREATE TABLE messages (
   grouped_id INTEGER,
   extra      TEXT,
   review     TEXT,                -- trascrizione corretta da Claude (NULL se non cambia niente)
-  marks      TEXT                 -- JSON: il testo a pezzi, con correzioni e dubbi
+  marks      TEXT,                -- JSON: il testo a pezzi, con correzioni e dubbi
+  rv         INTEGER NOT NULL DEFAULT 0   -- 1 se Claude ha riletto la trascrizione, anche senza correzioni
 );
 CREATE INDEX m_day ON messages(day, ts, id);
 CREATE TABLE days (
@@ -90,7 +91,7 @@ def build(conn: sqlite3.Connection, cfg: dict, out: Path = C.PUBLISH_PATH) -> di
             ex.execute("INSERT INTO senders(key, name, n) VALUES (?, ?, ?)", (idx, name, r["n"]))
 
         batch = []
-        insert = "INSERT INTO messages VALUES (" + ",".join("?" * 18) + ")"
+        insert = "INSERT INTO messages VALUES (" + ",".join("?" * 19) + ")"
         for r in conn.execute(
                 "SELECT id, ts, day, time, sender_id, sender_name, kind, text, transcript, transcript_status, "
                 "media_duration, reply_to, fwd_from, edit_date_utc, grouped_id, extra, "
@@ -103,7 +104,8 @@ def build(conn: sqlite3.Connection, cfg: dict, out: Path = C.PUBLISH_PATH) -> di
             batch.append((r["id"], r["ts"], r["day"], r["time"], key, name, r["kind"], r["text"] or None,
                           r["transcript"], r["transcript_status"], r["media_duration"], r["reply_to"],
                           r["fwd_from"], 1 if r["edit_date_utc"] else 0, r["grouped_id"], r["extra"],
-                          r["review_text"] if reviewed else None, r["review_marks"] if reviewed else None))
+                          r["review_text"] if reviewed else None, r["review_marks"] if reviewed else None,
+                          1 if reviewed else 0))
             if len(batch) >= 2000:
                 ex.executemany(insert, batch)
                 batch.clear()

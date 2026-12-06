@@ -155,8 +155,9 @@ mirate (parola sbagliata → parola giusta, con il motivo) e con i punti che res
 Non riscrive le frasi e non tocca lo stile, il dialetto o la punteggiatura.
 
 - La trascrizione di Whisper resta nell'archivio: la correzione è un livello in più.
-- Nella web-app le parole corrette sono evidenziate in verde: toccandole si vede che cosa
-  aveva scritto Whisper e perché è cambiata. I punti incerti sono sottolineati a puntini.
+- Nella web-app i vocali riletti da Claude hanno l'etichetta «Rivisto dall'AI», anche
+  quando non c'era niente da correggere. Le parole corrette sono evidenziate in verde:
+  toccandole si vede che cosa aveva scritto Whisper e perché è cambiata. I punti incerti sono sottolineati a puntini.
   «Mostra il testo di Whisper» fa vedere l'originale.
 - La ricerca trova sia le parole corrette sia quelle di Whisper. Gli export usano il testo
   corretto, con «(?)» dopo i punti incerti.

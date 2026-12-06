@@ -75,7 +75,7 @@ $total = (int) $tot->fetchColumn();
 // snippet() marca le parole trovate con due caratteri dell'area privata Unicode:
 // si sostituiscono con <mark> DOPO l'escape dell'HTML. Colonna -1: il pezzo viene dalla colonna
 // dove c'è la parola (di solito il testo corretto; la trascrizione di Whisper se solo lì).
-$st = $db->prepare("SELECT m.id, m.day, m.time, m.sender, m.sender_key, m.kind, m.duration,
+$st = $db->prepare("SELECT m.id, m.day, m.time, m.sender, m.sender_key, m.kind, m.duration, m.rv,
                            snippet(fts, -1, char(57344), char(57345), '…', 28) AS snip
                     FROM fts JOIN messages m ON m.id = fts.rowid
                     WHERE $cond ORDER BY m.ts $order, m.id $order LIMIT ? OFFSET ?");
@@ -91,7 +91,7 @@ foreach ($st as $r) {
     $results[] = ['id' => (int) $r['id'], 'day' => $r['day'], 'time' => $r['time'], 'sender' => $r['sender'],
                   'sender_key' => $r['sender_key'] === null ? null : (int) $r['sender_key'],
                   'kind' => $r['kind'], 'duration' => $r['duration'] === null ? null : (float) $r['duration'],
-                  'html' => $html];
+                  'rv' => (bool) $r['rv'], 'html' => $html];
 }
 tr_json(['q' => $q, 'total' => $total, 'page' => $page, 'per_page' => PER_PAGE,
          'more' => ($page + 1) * PER_PAGE < $total, 'by_sender' => (object) $bySender, 'results' => $results]);

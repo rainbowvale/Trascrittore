@@ -373,6 +373,8 @@
   const PARTS = [[0, 'Notte'], [6 * 3600, 'Mattina'], [12 * 3600, 'Pomeriggio'], [18 * 3600, 'Sera']];
   const partOf = (t) => PARTS.reduce((p, [from, name]) => (t >= from ? name : p), PARTS[0][1]);
   const pendingPill = `<span class="pill-pend">${ico('clock', 12, 2.5)}In coda per la trascrizione</span>`;
+  // etichetta dei vocali riletti da Claude, anche quando non c'era niente da correggere
+  const aiPill = `<span class="pill-ai">${ico('sparkles', 12, 2)}Rivisto dall'AI</span>`;
 
   // Trascrizione rivista da Claude: le parole corrette sono evidenziate, i pezzi incerti
   // sottolineati; un tocco spiega che cosa aveva scritto Whisper (o perché è incerto).
@@ -393,7 +395,7 @@
       .filter(Boolean).join(' e ');
     return `<p class="tr rv">${reviewedText(m.marks)}</p>`
       + (nf ? `<p class="tr og" hidden>${linkify(m.transcript || '')}</p>` : '')
-      + `<div class="rv-foot"><span class="rv-what">${ico('sparkles', 13)}Rivisto dall'AI: ${what}</span>`
+      + `<div class="rv-foot"><span class="rv-what">${what}</span>`
       + (nf ? '<button type="button" class="linkbtn" data-og aria-pressed="false">Mostra il testo di Whisper</button>' : '')
       + '</div>';
   }
@@ -419,7 +421,8 @@
       const pending = !['done', 'empty', 'failed'].includes(m.tstatus);
       return `<div class="voice"><div class="voice-head">
           <span class="voice-ico" aria-hidden="true">${ico(k.icon, 15)}</span><b>${k.label} · ${fmtDur(m.duration)}</b>
-          ${pending ? pendingPill : ''}<span class="sp"></span>${tm}</div>${transcriptBlock(m)}</div>`;
+          ${pending ? pendingPill : ''}${m.rv && m.tstatus === 'done' ? aiPill : ''}<span class="sp"></span>${tm}</div>
+          ${transcriptBlock(m)}</div>`;
     }
     if (m.kind === 'poll') {
       const opts = (x.options || []).map((o) => `<li>${esc(o)}</li>`).join('');
@@ -918,7 +921,8 @@
     return `<a class="res" href="#/d/${x.day}/m${x.id}">
       <span class="av ${cc}" aria-hidden="true">${esc(initial(x.sender))}</span>
       <span class="res-body"><span class="res-head"><span class="name ${cc}">${esc(x.sender || '?')}</span>
-        <time>${hm(x.time)}</time>${chip}</span><span class="res-snip">${x.html}</span></span></a>`;
+        <time>${hm(x.time)}</time>${chip}${x.rv ? `<span class="kchip ai">${ico('sparkles', 12)}Rivisto dall'AI</span>` : ''}</span>
+        <span class="res-snip">${x.html}</span></span></a>`;
   }
 
   function groupByDay(results) {

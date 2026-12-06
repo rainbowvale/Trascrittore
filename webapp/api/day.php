@@ -10,7 +10,7 @@ $db = tr_db();
 if ($db === null) tr_json(['error' => 'Archivio non ancora pubblicato'], 404);
 
 $st = $db->prepare('SELECT id, time, sender_key, sender, kind, text, transcript, tstatus, duration,
-                           reply_to, fwd, edited, extra, review, marks
+                           reply_to, fwd, edited, extra, review, marks, rv
                     FROM messages WHERE day = ? ORDER BY ts, id');
 $st->execute([$day]);
 $messages = [];
@@ -24,6 +24,7 @@ foreach ($st as $m) {
     $m['extra'] = $m['extra'] ? json_decode((string) $m['extra'], true) : null;
     // revisione con Claude: il testo a pezzi, con le correzioni e i dubbi
     $m['marks'] = $m['marks'] ? json_decode((string) $m['marks'], true) : null;
+    $m['rv'] = (bool) $m['rv'];        // riletta da Claude, anche se non ha corretto niente
     if ($m['reply_to']) $replyIds[$m['reply_to']] = true;
     $messages[] = $m;
 }
