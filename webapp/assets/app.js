@@ -314,10 +314,16 @@
       if (t.t_failed) notes.push(`${plural(t.t_failed, 'non riuscito', 'non riusciti')}.`);
       if (notes.length) voices += `<p class="small">${notes.join(' ')}</p>`;
     }
+    let backup = '';
+    if (s.meta.backup_error) {
+      backup = '<p class="small warn-line">Ultimo backup sul server non riuscito: si riprova da solo al prossimo giro.</p>';
+    } else if (s.meta.last_backup_at) {
+      backup = `<p class="small">Ultimo backup sul server: ${esc(relWhen(s.meta.last_backup_at))}.</p>`;
+    }
     const ver = body.dataset.version ? `<p class="small">Trascrittore v${esc(body.dataset.version)}</p>` : '';
     return `<section class="card stat ${s.level}" aria-labelledby="stat-title">
       <div class="stat-title" id="stat-title">${ico(s.level === 'ok' ? 'check' : 'alert', 18)}${title}</div>
-      <p>${esc(text)}</p>${extra}${voices}${ver}
+      <p>${esc(text)}</p>${extra}${voices}${backup}${ver}
     </section>`;
   }
 

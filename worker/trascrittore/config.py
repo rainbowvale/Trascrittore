@@ -51,7 +51,13 @@ DEFAULTS: dict[str, Any] = {
         "home_app_dir": "domains/cittadinodelmondo.com/public_html/home_app",
         "every_minutes": 20,      # durante una trascrizione lunga, ripubblica ogni N minuti
     },
-    "notify": True,               # notifiche macOS quando qualcosa va storto
+    "backup": {                   # copia dell'archivio sul server (stesso accesso SSH di publish)
+        "enabled": True,
+        "remote_dir": "backups/trascrittore",   # relativa alla home del server, fuori dal sito
+        "keep_days": 14,          # ultime copie tenute
+        "keep_months": 12,        # più una copia al mese per gli ultimi N mesi
+    },
+    "notify": True,              # notifiche macOS quando qualcosa va storto
 }
 
 

@@ -5,12 +5,15 @@
     ./trascrittore sync         scarica messaggi nuovi e vocali
     ./trascrittore transcribe   trascrive i vocali in attesa
     ./trascrittore publish      aggiorna la web-app sul server
-    ./trascrittore run          ciclo completo (sync → trascrizione → pubblicazione)
+    ./trascrittore backup       copia subito l'archivio sul server
+    ./trascrittore restore      riporta l'archivio dal backup sul server (es. su un Mac nuovo)
+    ./trascrittore run          ciclo completo (sync → trascrizione → backup → pubblicazione)
     ./trascrittore status       riepilogo dell'archivio
     ./trascrittore retry        rimette in coda i vocali non riusciti
 
 Il servizio di macOS (launchd) lancia ogni ora «run --if-due»: l'aggiornamento parte una
 volta al giorno, dopo l'ora indicata in daily_time, appena il Mac è acceso e sveglio.
+Alla fine del giro, se l'archivio è cambiato, ne carica una copia sul server.
 """
 from __future__ import annotations
 
@@ -21,7 +24,9 @@ import getpass
 import json
 import logging
 import logging.handlers
+import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -264,6 +269,22 @@ def do_publish(conn, cfg: dict) -> bool:
     return True
 
 
+def do_backup(conn, cfg: dict) -> bool:
+    from . import backup as B
+
+    try:
+        B.run(conn, cfg)
+    except (B.BackupError, OSError, sqlite3.Error) as exc:
+        message = str(exc) if isinstance(exc, B.BackupError) else f"Backup sul server non riuscito: {exc}"
+        log.error("%s", message)
+        D.meta_set(conn, "backup_error", message)
+        D.meta_set(conn, "backup_error_at", D.now_iso())
+        conn.commit()
+        _notify_throttled(conn, cfg, message)
+        return False
+    return True
+
+
 def cmd_sync(args) -> int:
     cfg = C.load()
     since = None
@@ -335,9 +356,14 @@ def _run(args, cfg: dict) -> int:
             if can_publish:
                 do_publish(conn, cfg)
 
+    from . import backup as B
+    if can_publish and B.configured(cfg) and B.due(conn):
+        do_backup(conn, cfg)
+        mark_dirty(conn)      # la web-app mostra quando è stato fatto l'ultimo backup
+
     if can_publish and (args.publish or D.meta_get(conn, "publish_pending")):
         do_publish(conn, cfg)
-    return 1 if (D.meta_get(conn, "last_error") or D.meta_get(conn, "publish_error")) else 0
+    return 1 if any(D.meta_get(conn, k) for k in ("last_error", "publish_error", "backup_error")) else 0
 
 
 def cmd_status(args) -> int:
@@ -369,6 +395,139 @@ def cmd_status(args) -> int:
     perr = D.meta_get(conn, "publish_error")
     if perr:
         print(f"  ⚠ pubblicazione sul server non riuscita: {perr}")
+    from . import backup as B
+    if B.configured(cfg):
+        try:
+            where = f"sul server in ~/{B.remote_dir(cfg)}"
+        except B.BackupError as exc:
+            where = str(exc)
+        print(f"  ultimo backup:  {when('last_backup_at')}  ({where})")
+    berr = D.meta_get(conn, "backup_error")
+    if berr:
+        print(f"  ⚠ backup non riuscito ({when('backup_error_at')}): {berr}")
+    return 0
+
+
+BACKUP_NOT_CONFIGURED = (
+    "Backup non configurato: in config.local.json servono le impostazioni SSH del server "
+    "(publish.ssh_host, ssh_port, ssh_user, ssh_key) e backup.enabled non deve essere false.\n"
+    "Vedi il README, «Backup e cambio di Mac».")
+
+
+def cmd_backup(args) -> int:
+    from . import backup as B
+
+    cfg = C.load()
+    if not B.configured(cfg):
+        print(BACKUP_NOT_CONFIGURED)
+        return 1
+    if not C.DB_PATH.exists():
+        print("Archivio non ancora creato: non c'è niente da copiare.")
+        return 1
+    conn = D.connect(C.DB_PATH)      # senza lucchetto: la copia si può fare anche durante un «run»
+    return 0 if do_backup(conn, cfg) else 1
+
+
+def _local_messages(path: Path) -> int:
+    """Messaggi nell'archivio di questo Mac: 0 se non c'è o è vuoto, -1 se è illeggibile."""
+    if not path.exists():
+        return 0
+    try:
+        c = sqlite3.connect(path, timeout=60)
+        try:
+            return c.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return -1
+
+
+def cmd_restore(args) -> int:
+    from . import backup as B
+
+    cfg = C.load()
+    if not B.configured(cfg):
+        print(BACKUP_NOT_CONFIGURED)
+        return 1
+    if args.check:
+        return _restore(B, cfg, args, install=False)
+    with run_lock():
+        return _restore(B, cfg, args, install=True)
+
+
+def _restore(B, cfg: dict, args, install: bool) -> int:
+    tz = ZoneInfo(cfg["timezone"])
+    if install:
+        existing = _local_messages(C.DB_PATH)
+        if existing and not args.force:
+            what = f"{existing} messaggi" if existing > 0 else "illeggibile"
+            print(f"Su questo Mac c'è già un archivio ({what}). Per sostituirlo con il backup aggiungi --force:\n"
+                  "quello attuale non viene cancellato, resta in data/ con il nome "
+                  "archivio.prima-del-ripristino-….sqlite.")
+            return 1
+    restored = B.WORK_DIR / "archivio.ripristino.sqlite"
+    try:
+        days = B.list_remote(cfg)
+        if not days:
+            print(f"Sul server non c'è ancora nessun backup (cartella ~/{B.remote_dir(cfg)}).")
+            return 1
+        day = args.date or days[0]
+        if day not in days:
+            print(f"Sul server non c'è un backup del {day}. Ci sono: {', '.join(days)}")
+            return 1
+        print(f"Backup sul server: {len(days)}, dal {days[-1]} al {days[0]}. Scarico quello del {day}…")
+        gz = B.fetch(cfg, day)
+        try:
+            info = B.unpack(gz, restored)
+        finally:
+            gz.unlink(missing_ok=True)
+    except B.BackupError as exc:
+        print(f"✖ {exc}")
+        return 1
+
+    synced = (datetime.fromisoformat(info["last_sync_at"]).astimezone(tz).strftime("%d/%m/%Y %H:%M")
+              if info["last_sync_at"] else "mai")
+    print(f"✔ Backup integro: chat «{info['chat_title'] or '?'}», {info['n']} messaggi "
+          f"dal {info['first_day'] or '-'} al {info['last_day'] or '-'}, {info['n_voice']} vocali "
+          f"({info['t_done']} trascritti), ultimo aggiornamento da Telegram {synced}.")
+    want = cfg["telegram"].get("chat_id")
+    if want and info["chat_id"] and str(want) != str(info["chat_id"]):
+        print(f"⚠ Il backup è della chat con id {info['chat_id']}, mentre config.local.json indica {want}.")
+    if not install:
+        B.remove_db_files(restored)
+        print("Verifica finita: l'archivio di questo Mac non è stato toccato.")
+        return 0
+
+    if C.DB_PATH.exists():
+        try:      # riporta nel file principale ciò che è ancora nel -wal, poi lo mette da parte
+            c = sqlite3.connect(C.DB_PATH, timeout=60)
+            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            c.close()
+        except sqlite3.Error:
+            pass
+        old = C.DB_PATH.with_name(f"archivio.prima-del-ripristino-{datetime.now():%Y%m%d-%H%M%S}.sqlite")
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(str(C.DB_PATH) + suffix)
+            if src.exists():
+                src.rename(Path(str(old) + suffix))
+        print(f"L'archivio che c'era è stato messo da parte: data/{old.name}")
+    os.replace(restored, C.DB_PATH)
+    os.chmod(C.DB_PATH, 0o600)
+    conn = D.connect(C.DB_PATH)
+    for k in ("publish_error", "backup_error", "backup_error_at", "last_notice_at"):
+        D.meta_set(conn, k, None)
+    D.meta_set(conn, "publish_pending", "1")
+    conn.commit()
+    conn.close()
+
+    print("✔ Archivio ripristinato.\n\nProssimi passi:")
+    if not C.SESSION_PATH.with_name(C.SESSION_PATH.name + ".session").exists():
+        print("  ./trascrittore login   rifà l'accesso a Telegram (la sessione non è nel backup);\n"
+              "                         alla fine propone di attivare l'aggiornamento automatico")
+    print("  ./trascrittore run     scarica i messaggi arrivati dopo il backup e trascrive i vocali\n"
+          "                         rimasti in coda (gli audio si riscaricano da Telegram)\n"
+          "Se il vecchio Mac è ancora acceso, lì togli l'aggiornamento automatico con\n"
+          "«scripts/install_launchd.sh --remove»: due Mac sulla stessa chat si fanno concorrenza.")
     return 0
 
 
@@ -386,6 +545,13 @@ def cmd_retry(args) -> int:
     return 0
 
 
+def _day_arg(value: str) -> str:
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        raise argparse.ArgumentTypeError("serve una data nel formato AAAA-MM-GG") from None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="trascrittore", description="Archivio e trascrizione della chat Telegram.")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -401,6 +567,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int)
     p.set_defaults(fn=cmd_transcribe)
     sub.add_parser("publish", help="aggiorna la web-app").set_defaults(fn=cmd_publish)
+    sub.add_parser("backup", help="copia subito l'archivio sul server").set_defaults(fn=cmd_backup)
+    p = sub.add_parser("restore", help="riporta l'archivio dal backup sul server")
+    p.add_argument("--check", action="store_true", help="scarica e verifica soltanto, senza toccare l'archivio")
+    p.add_argument("--date", type=_day_arg, help="backup di un giorno preciso (AAAA-MM-GG); di base il più recente")
+    p.add_argument("--force", action="store_true",
+                   help="sostituisce l'archivio di questo Mac (che viene messo da parte, non cancellato)")
+    p.set_defaults(fn=cmd_restore)
     p = sub.add_parser("run", help="ciclo completo")
     p.add_argument("--if-due", action="store_true", help="aggiorna da Telegram solo se è il momento")
     p.add_argument("--publish", action="store_true", help="pubblica anche se non c'è nulla di nuovo")

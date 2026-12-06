@@ -202,6 +202,7 @@ a.cd.sel { background: var(--accent); color: #FFFFFF; font-weight: 700; }
 .stat.err .stat-title svg { color: var(--err); }
 .stat p { margin: 0; font-size: 13px; color: var(--text-2); overflow-wrap: anywhere; }
 .stat .small { font-size: 12px; color: var(--text-3); }
+.stat .warn-line { color: var(--warn-fg); }
 .stat-row { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; }
 .stat-row span { color: var(--text-2); }
 .stat-row b { font-weight: 600; }

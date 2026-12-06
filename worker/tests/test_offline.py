@@ -123,6 +123,91 @@ def test_store_and_publish():
     assert names == ["Anna", "Bruno", "Carla"]
 
 
+def test_backup_retention():
+    import calendar
+    from datetime import date, timedelta
+
+    from trascrittore import backup as B
+
+    days = [(date(2026, 12, 6) - timedelta(days=i)).isoformat() for i in range(400)]
+    names = [f"archivio-{d}.sqlite.gz" for d in days]
+    names += ["archivio-2026-12-01.sqlite.gz.part", "archivio-2026-12-06.sqlite.gz.part", "altro.txt"]
+    remove = B.plan_prune(names, 14, 12, "2026-12-06")
+    kept = set(names) - set(remove)
+    kept_days = sorted(n[9:19] for n in kept if n.endswith(".sqlite.gz"))
+    assert kept_days[-14:] == sorted(days[:14])                      # le ultime 14 copie
+    monthly = [f"2026-{m:02d}-{calendar.monthrange(2026, m)[1]:02d}" for m in range(1, 11)]
+    assert kept_days[:-14] == monthly, kept_days[:-14]               # + l'ultima di ogni mese
+    assert "archivio-2026-12-01.sqlite.gz.part" in remove            # caricamento interrotto
+    assert {"archivio-2026-12-06.sqlite.gz.part", "altro.txt"} <= kept
+    assert B.plan_prune(["archivio-2026-12-06.sqlite.gz"], 0, 0, "2026-12-06") == []
+
+
+def test_backup_remote_dir():
+    from trascrittore import backup as B
+
+    cfg = C.load()
+    assert B.remote_dir(cfg) == "backups/trascrittore"
+    cfg["backup"]["remote_dir"] = "~/backups/altro/"
+    assert B.remote_dir(cfg) == "backups/altro"
+    for bad in ("", "../fuori", "x/../../y", "domains/sito/public_html/backup", "con spazio", "a;rm -rf b"):
+        cfg["backup"]["remote_dir"] = bad
+        try:
+            B.remote_dir(cfg)
+        except B.BackupError:
+            continue
+        raise AssertionError(f"accettato: {bad!r}")
+
+
+def test_backup_snapshot_and_unpack():
+    import gzip
+
+    from trascrittore import backup as B
+
+    conn = D.connect(Path(_tmp) / "backup-prova.sqlite")
+    kinds = {"voice", "video_note"}
+    for mid, text in ((20, "Prima"), (21, "Seconda")):
+        rec = T.message_record(msg(mid, message=text, uid=111), CHAT, TZ, kinds)
+        rec["sender_name"] = "Anna"
+        D.upsert_message(conn, rec)
+    D.meta_set(conn, "chat_id", str(CHAT))
+    D.meta_set(conn, "chat_title", "Prova")
+    conn.commit()
+    assert not B.due(conn)                       # mai aggiornato da Telegram: niente da salvare
+    D.meta_set(conn, "last_sync_at", D.now_iso())
+    conn.commit()
+    assert B.due(conn)
+
+    gz, n = B.snapshot(conn, "2025-04-08")
+    assert n == 2 and gz.name == "archivio-2025-04-08.sqlite.gz"
+    assert gz.stat().st_mode & 0o777 == 0o600
+    assert sorted(p.name for p in B.WORK_DIR.iterdir()) == [gz.name]     # niente copie intermedie
+    out = Path(_tmp) / "ripristinato.sqlite"
+    info = B.unpack(gz, out)
+    assert info["n"] == 2 and info["chat_title"] == "Prova" and info["chat_id"] == str(CHAT)
+    assert sqlite3.connect(out).execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+
+    D.meta_set(conn, "last_backup_state", B.state(conn))
+    conn.commit()
+    assert not B.due(conn)
+    rec = T.message_record(msg(22, message="Terza", uid=111), CHAT, TZ, kinds)
+    rec["sender_name"] = "Anna"
+    D.upsert_message(conn, rec)
+    conn.commit()
+    assert B.due(conn)                           # archivio cambiato: serve un nuovo backup
+
+    for name, data in (("rotto.sqlite.gz", b"non compresso"), ("non-db.sqlite.gz", gzip.compress(b"ciao"))):
+        bad = Path(_tmp) / name
+        bad.write_bytes(data)
+        try:
+            B.unpack(bad, Path(_tmp) / "x.sqlite")
+        except B.BackupError:
+            pass
+        else:
+            raise AssertionError(f"accettato: {name}")
+        assert not (Path(_tmp) / "x.sqlite").exists() and not (Path(_tmp) / "x.sqlite.tmp").exists()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

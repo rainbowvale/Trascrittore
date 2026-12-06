@@ -10,6 +10,8 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
 - Nella web-app: calendario, lettura giorno per giorno, ricerca nei testi e nei vocali
   (con filtri per tipo, persone e periodo), export del giorno o del mese in TXT, Markdown
   o Word. Si usa anche dal telefono.
+- Ogni giorno una copia dell'archivio va sul server: se il Mac si rompe o si cambia, si
+  riparte da lì (vedi [Backup e cambio di Mac](#backup-e-cambio-di-mac)).
 
 > **Il repository è pubblico.** Qui c'è solo il codice. Chat, trascrizioni, vocali,
 > sessione Telegram, credenziali e dati del server restano sul Mac, in file esclusi da git
@@ -18,14 +20,14 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
 ## Come funziona
 
 ```
- Mac (worker Python, ogni ora via launchd)                 Server (Hostinger)
- ┌──────────────────────────────────────────┐   scp    ┌──────────────────────────────┐
- │ Telegram (account utente, Telethon)       │ ───────▶ │ trascrittore_app/            │
+ Mac (worker Python, ogni ora via launchd)              Server (Hostinger)
+ ┌───────────────────────────────────────────┐   scp    ┌──────────────────────────────┐
+ │ Telegram (account utente, Telethon)       │ ───────▶ │ trascrittore_app/  (web-app) │
  │   → data/archivio.sqlite  (archivio)      │          │   var/archivio.sqlite (lett.)│
  │   → data/media/…          (vocali .ogg)   │          │   PHP + JS, login SSO di home│
- │ Whisper large-v3-turbo su GPU (MLX)       │          └──────────────────────────────┘
- │   → trascrizioni nell'archivio            │
- └──────────────────────────────────────────┘
+ │ Whisper large-v3-turbo su GPU (MLX)       │          │ backups/trascrittore/        │
+ │   → trascrizioni nell'archivio            │          │   archivio-<data>.sqlite.gz  │
+ └───────────────────────────────────────────┘          └──────────────────────────────┘
 ```
 
 1. **Aggiornamento da Telegram.** Una volta al giorno, dopo le 06:00, scarica i messaggi
@@ -40,6 +42,8 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
 3. **Pubblicazione.** Dall'archivio si crea una copia di sola lettura con l'indice di
    ricerca e la si carica sul server, al posto della precedente. Durante una
    trascrizione lunga, come la prima, la copia si aggiorna ogni 20 minuti.
+4. **Backup.** Alla fine del giro, se l'archivio è cambiato (di solito una volta al
+   giorno), una copia compressa e verificata va sul server, fuori dal sito.
 
 Il job di launchd parte ogni ora e al login. Se il Mac dormiva o era spento, recupera al
 risveglio o all'accensione. Mentre lavora tiene il Mac sveglio (`caffeinate`). Se qualcosa
@@ -102,6 +106,9 @@ scripts/install_launchd.sh --remove   # lo toglie
 | `./trascrittore sync [--since AAAA-MM-GG]` | solo l'aggiornamento da Telegram (con `--since` rilegge da quella data) |
 | `./trascrittore transcribe [--limit N]` | solo le trascrizioni in coda |
 | `./trascrittore publish` | ricrea e carica la copia per la web-app |
+| `./trascrittore backup` | carica subito un backup dell'archivio sul server |
+| `./trascrittore restore --check` | scarica l'ultimo backup e lo verifica, senza toccare niente |
+| `./trascrittore restore [--date AAAA-MM-GG] [--force]` | rimette l'archivio dal backup (con `--force` sostituisce quello esistente, che resta in `data/`) |
 | `./trascrittore retry` | rimette in coda i vocali non scaricati o non trascritti |
 | `./trascrittore chats` | elenca le conversazioni dell'account (per trovare il nome esatto) |
 | `./trascrittore login` | accesso a Telegram e scelta della chat |
@@ -121,6 +128,46 @@ Log: `data/logs/trascrittore.log` (worker) e `data/logs/launchd.log` (avvii auto
   videomessaggi).
 - `aliases`: `{"<id mittente Telegram>": "Nome"}` per cambiare il nome mostrato.
 - `publish.every_minutes`: ogni quanto ripubblicare durante le trascrizioni lunghe.
+- `backup`: `remote_dir` (cartella sul server, relativa alla home e fuori da
+  `public_html`; predefinita `backups/trascrittore`), `keep_days` (14), `keep_months` (12),
+  `enabled` (`true`). Usa lo stesso accesso SSH di `publish`.
+
+## Backup e cambio di Mac
+
+| | Mac (`data/`) | Server |
+|---|---|---|
+| Archivio: messaggi, trascrizioni, mittenti | `archivio.sqlite` | un backup al giorno in `~/backups/trascrittore/` |
+| Copia per la web-app (sola lettura) | `publish/` | `trascrittore_app/var/` |
+| Vocali (audio) | `media/` | no: restano su Telegram e si riscaricano |
+| Sessione Telegram e credenziali | `telegram.session`, `config.local.json` | mai |
+
+Il backup è un file `archivio-AAAA-MM-GG.sqlite.gz`, in una cartella con permessi 700
+fuori dal sito, raggiungibile solo via SSH. Arriva come `.part` e prende il nome definitivo
+solo se il checksum calcolato sul server coincide con quello del Mac. Restano le ultime 14
+copie più la più recente di ognuno degli ultimi 12 mesi. Se un backup non riesce arriva una
+notifica, la web-app lo segnala nel riquadro sullo stato dell'archivio e il giro successivo
+riprova. Ogni tanto conviene una prova: `./trascrittore restore --check`.
+
+**Mac nuovo con Assistente Migrazione.** La cartella del progetto passa intera, con
+`data/`. Sul vecchio Mac si toglie prima l'avvio automatico
+(`scripts/install_launchd.sh --remove`): due Mac sulla stessa sessione Telegram
+rischiano che Telegram la revochi. Sul nuovo si rilanciano `scripts/setup.sh` e
+`scripts/install_launchd.sh`, che non fanno danni se è già tutto a posto.
+
+**Mac nuovo da zero, o il vecchio non c'è più.**
+
+1. `git clone https://github.com/rainbowvale/Trascrittore.git` e `scripts/setup.sh`.
+2. `config.local.json` con la sezione `publish` (modello in `config.local.example.json`).
+   Serve una chiave SSH per il server: se la vecchia è persa se ne crea una nuova
+   (`ssh-keygen -t ed25519`) e la si aggiunge in hPanel → Avanzate → Accesso SSH.
+3. `./trascrittore restore`: scarica l'ultimo backup, lo verifica e lo mette in `data/`.
+4. `./trascrittore login`: nuovo accesso a Telegram, perché la sessione non è nel backup.
+   Alla fine propone di attivare l'avvio automatico.
+
+Il primo giro scarica solo i messaggi arrivati dopo il backup. I vocali già trascritti non
+servono più: la trascrizione è nel backup. Se il backup mancasse si riparte da zero: il
+primo giro riscarica da Telegram tutta la chat dal 1° aprile 2025 e ritrascrive i vocali in
+qualche ora, ma i messaggi cancellati da Telegram nel frattempo non tornano.
 
 ## Sviluppo
 
@@ -137,7 +184,7 @@ In locale serve `webapp/lib/config.php` con `'enabled' => false` (vedi
 Struttura:
 
 ```
-worker/trascrittore/   worker Python: telegram_sync, transcribe, publish, db, config
+worker/trascrittore/   worker Python: telegram_sync, transcribe, publish, backup, db, config
 webapp/                web-app PHP (index.php, api/, assets/, lib/), versione in VERSION
 scripts/               setup, deploy, launchd, dati di prova
 trascrittore           comando da terminale (usa .venv)

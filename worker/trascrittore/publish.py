@@ -123,6 +123,8 @@ def build(conn: sqlite3.Connection, cfg: dict, out: Path = C.PUBLISH_PATH) -> di
             "last_sync_at": D.meta_get(conn, "last_sync_at"),
             "last_error": D.meta_get(conn, "last_error"),
             "last_error_at": D.meta_get(conn, "last_error_at"),
+            "last_backup_at": D.meta_get(conn, "last_backup_at"),
+            "backup_error": D.meta_get(conn, "backup_error"),
             "published_at": D.now_iso(),
             "worker_version": __version__,
             "model": cfg["transcription"].get("model"),
