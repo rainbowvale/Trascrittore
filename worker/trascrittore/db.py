@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
@@ -55,7 +55,39 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_msg_day   ON messages(chat_id, day);
 CREATE INDEX IF NOT EXISTS idx_msg_media ON messages(media_status);
 CREATE INDEX IF NOT EXISTS idx_msg_tr    ON messages(transcript_status);
+
+-- Revisioni con Claude: un lotto (Message Batch) per ogni invio, con i costi
+CREATE TABLE IF NOT EXISTS review_batches (
+  id            TEXT PRIMARY KEY,                -- id del lotto presso Anthropic
+  model         TEXT    NOT NULL,
+  created_at    TEXT    NOT NULL,
+  ended_at      TEXT,                            -- NULL finché i risultati non sono applicati
+  days          INTEGER NOT NULL,
+  notes         INTEGER NOT NULL,                -- vocali da rivedere
+  chars         INTEGER NOT NULL,                -- caratteri inviati (per le stime successive)
+  targets       TEXT    NOT NULL,                -- JSON {custom_id: {numero nel testo: id messaggio}}
+  input_tokens  INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd      REAL    NOT NULL DEFAULT 0,
+  outcome       TEXT
+);
 """
+
+# Colonne aggiunte dopo la prima versione: si aggiungono da sole agli archivi esistenti.
+REVIEW_COLUMNS = (
+    ("review_status", "TEXT"),        # NULL = da rivedere | queued | done | failed
+    ("review_text", "TEXT"),          # testo corretto, solo se diverso dalla trascrizione
+    ("review_marks", "TEXT"),         # JSON: il testo a pezzi, con correzioni e dubbi
+    ("review_fixes", "INTEGER"),
+    ("review_doubts", "INTEGER"),
+    ("review_model", "TEXT"),
+    ("review_error", "TEXT"),
+    ("reviewed_at", "TEXT"),
+)
+
+# Una trascrizione nuova annulla la revisione di quella vecchia.
+REVIEW_RESET = ("review_status = NULL, review_text = NULL, review_marks = NULL, review_fixes = NULL, "
+                "review_doubts = NULL, review_model = NULL, review_error = NULL, reviewed_at = NULL")
 
 UPSERT = """
 INSERT INTO messages (chat_id, id, date_utc, ts, day, time, sender_id, sender_name, kind, text,
@@ -92,7 +124,12 @@ def connect(path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
-    conn.execute("INSERT OR IGNORE INTO meta(k, v) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+    have = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+    for name, kind in REVIEW_COLUMNS:
+        if name not in have:
+            conn.execute(f"ALTER TABLE messages ADD COLUMN {name} {kind}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_msg_rv ON messages(review_status)")
+    meta_set(conn, "schema_version", SCHEMA_VERSION)
     conn.commit()
     return conn
 

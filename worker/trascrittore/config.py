@@ -1,7 +1,7 @@
 """Configurazione locale.
 
 Tutto ciò che è personale o segreto (credenziali Telegram, chat, host SSH del server,
-prompt con i nomi) sta in `config.local.json` nella radice del progetto: il file è
+prompt con i nomi, eventuale chiave di Anthropic) sta in `config.local.json` nella radice del progetto: il file è
 escluso da git perché il repository è pubblico. Qui ci sono solo i valori predefiniti.
 """
 from __future__ import annotations
@@ -56,6 +56,15 @@ DEFAULTS: dict[str, Any] = {
         "remote_dir": "backups/trascrittore",   # relativa alla home del server, fuori dal sito
         "keep_days": 14,          # ultime copie tenute
         "keep_months": 12,        # più una copia al mese per gli ultimi N mesi
+    },
+    "review": {                   # revisione delle trascrizioni con Claude (API di Anthropic, a pagamento)
+        "enabled": False,         # true = ogni giorno manda in revisione i vocali nuovi
+        "model": "claude-opus-5-5",
+        "effort": "medium",       # low | medium | high: quanto ragiona Claude (e quanto costa)
+        "since": "",              # AAAA-MM-GG: il giro automatico rivede solo da questo giorno in poi
+        "context": "",            # chi sono le persone del gruppo, soprannomi, luoghi ricorrenti
+                                  # (vuoto = si usa transcription.initial_prompt)
+        "api_key": "",            # facoltativa: senza, vale l'accesso fatto con «ant auth login»
     },
     "notify": True,              # notifiche macOS quando qualcosa va storto
 }

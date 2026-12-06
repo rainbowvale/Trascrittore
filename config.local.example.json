@@ -11,5 +11,9 @@
     "ssh_port": 22,
     "ssh_user": "utente",
     "ssh_key": "~/.ssh/chiave_del_server"
+  },
+  "review": {
+    "enabled": false,
+    "context": "Chat di gruppo tra amici: Nome1, Nome2, Nome3. Si parla di lavoro, viaggi e famiglia."
   }
 }

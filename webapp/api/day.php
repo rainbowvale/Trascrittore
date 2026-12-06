@@ -10,7 +10,7 @@ $db = tr_db();
 if ($db === null) tr_json(['error' => 'Archivio non ancora pubblicato'], 404);
 
 $st = $db->prepare('SELECT id, time, sender_key, sender, kind, text, transcript, tstatus, duration,
-                           reply_to, fwd, edited, extra
+                           reply_to, fwd, edited, extra, review, marks
                     FROM messages WHERE day = ? ORDER BY ts, id');
 $st->execute([$day]);
 $messages = [];
@@ -22,6 +22,8 @@ foreach ($st as $m) {
     $m['reply_to'] = $m['reply_to'] === null ? null : (int) $m['reply_to'];
     $m['edited'] = (bool) $m['edited'];
     $m['extra'] = $m['extra'] ? json_decode((string) $m['extra'], true) : null;
+    // revisione con Claude: il testo a pezzi, con le correzioni e i dubbi
+    $m['marks'] = $m['marks'] ? json_decode((string) $m['marks'], true) : null;
     if ($m['reply_to']) $replyIds[$m['reply_to']] = true;
     $messages[] = $m;
 }
@@ -32,7 +34,7 @@ if ($replyIds) {
     $ids = array_keys($replyIds);
     $in = implode(',', array_fill(0, count($ids), '?'));
     $q = $db->prepare("SELECT id, day, sender, sender_key, kind,
-                              substr(coalesce(nullif(text, ''), transcript, ''), 1, 160) AS snip
+                              substr(coalesce(nullif(text, ''), review, transcript, ''), 1, 160) AS snip
                        FROM messages WHERE id IN ($in)");
     $q->execute($ids);
     foreach ($q as $r) {

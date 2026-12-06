@@ -140,7 +140,7 @@ def run_pending(conn, cfg: dict, *, budget_secs: float | None = None, limit: int
             conn.execute(
                 "UPDATE messages SET transcript = ?, transcript_status = ?, transcript_model = ?, "
                 "transcript_lang = ?, transcript_segments = ?, transcript_error = NULL, "
-                "transcript_attempts = transcript_attempts + 1, transcribed_at = ? "
+                "transcript_attempts = transcript_attempts + 1, transcribed_at = ?, " + D.REVIEW_RESET + " "
                 "WHERE chat_id = ? AND id = ?",
                 (res["text"], status, tr.model_ref, res["language"],
                  json.dumps(res["segments"], ensure_ascii=False), D.now_iso(), *key))

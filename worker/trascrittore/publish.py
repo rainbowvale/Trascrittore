@@ -39,7 +39,9 @@ CREATE TABLE messages (
   fwd        TEXT,
   edited     INTEGER NOT NULL DEFAULT 0,
   grouped_id INTEGER,
-  extra      TEXT
+  extra      TEXT,
+  review     TEXT,                -- trascrizione corretta da Claude (NULL se non cambia niente)
+  marks      TEXT                 -- JSON: il testo a pezzi, con correzioni e dubbi
 );
 CREATE INDEX m_day ON messages(day, ts, id);
 CREATE TABLE days (
@@ -49,7 +51,9 @@ CREATE TABLE days (
   voice_secs REAL    NOT NULL,
   n_pending  INTEGER NOT NULL
 );
-CREATE VIRTUAL TABLE fts USING fts5(body, tokenize = 'unicode61 remove_diacritics 2');
+-- body: testo e trascrizione (corretta, se rivista); orig: la trascrizione di Whisper, se la
+-- revisione l'ha cambiata (così si trovano anche le parole come le aveva scritte Whisper)
+CREATE VIRTUAL TABLE fts USING fts5(body, orig, tokenize = 'unicode61 remove_diacritics 2');
 """
 
 
@@ -86,21 +90,25 @@ def build(conn: sqlite3.Connection, cfg: dict, out: Path = C.PUBLISH_PATH) -> di
             ex.execute("INSERT INTO senders(key, name, n) VALUES (?, ?, ?)", (idx, name, r["n"]))
 
         batch = []
+        insert = "INSERT INTO messages VALUES (" + ",".join("?" * 18) + ")"
         for r in conn.execute(
                 "SELECT id, ts, day, time, sender_id, sender_name, kind, text, transcript, transcript_status, "
-                "media_duration, reply_to, fwd_from, edit_date_utc, grouped_id, extra "
+                "media_duration, reply_to, fwd_from, edit_date_utc, grouped_id, extra, "
+                "review_status, review_text, review_marks "
                 "FROM messages WHERE chat_id = ? ORDER BY ts, id", (chat_id,)):
             key, name = keymap.get(r["sender_id"], (None, None))
             if name is None:
                 name = aliases.get(str(r["sender_id"])) or latest_names.get(r["sender_id"]) or r["sender_name"]
+            reviewed = r["review_status"] == "done" and r["transcript_status"] == "done"
             batch.append((r["id"], r["ts"], r["day"], r["time"], key, name, r["kind"], r["text"] or None,
                           r["transcript"], r["transcript_status"], r["media_duration"], r["reply_to"],
-                          r["fwd_from"], 1 if r["edit_date_utc"] else 0, r["grouped_id"], r["extra"]))
+                          r["fwd_from"], 1 if r["edit_date_utc"] else 0, r["grouped_id"], r["extra"],
+                          r["review_text"] if reviewed else None, r["review_marks"] if reviewed else None))
             if len(batch) >= 2000:
-                ex.executemany("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", batch)
+                ex.executemany(insert, batch)
                 batch.clear()
         if batch:
-            ex.executemany("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", batch)
+            ex.executemany(insert, batch)
 
         ex.execute(
             """INSERT INTO days (day, n, n_voice, voice_secs, n_pending)
@@ -110,11 +118,15 @@ def build(conn: sqlite3.Connection, cfg: dict, out: Path = C.PUBLISH_PATH) -> di
                       SUM(CASE WHEN tstatus = 'pending' THEN 1 ELSE 0 END)
                FROM messages GROUP BY day""")
         ex.execute(
-            """INSERT INTO fts(rowid, body)
-               SELECT id, trim(coalesce(text, '') || ' ' || coalesce(transcript, '')) FROM messages
+            """INSERT INTO fts(rowid, body, orig)
+               SELECT id, trim(coalesce(text, '') || ' ' || coalesce(review, transcript, '')),
+                      CASE WHEN review IS NOT NULL THEN transcript ELSE '' END
+               FROM messages
                WHERE kind <> 'service' AND (coalesce(text, '') <> '' OR coalesce(transcript, '') <> '')""")
 
         totals = D.counts(conn)
+        from . import review as R
+        rc = R.counts(conn)
         meta = {
             "chat_title": D.meta_get(conn, "chat_title") or cfg["telegram"].get("chat_title") or "",
             "start_date": cfg.get("start_date"),
@@ -129,6 +141,8 @@ def build(conn: sqlite3.Connection, cfg: dict, out: Path = C.PUBLISH_PATH) -> di
             "worker_version": __version__,
             "model": cfg["transcription"].get("model"),
             "totals": json.dumps(totals, ensure_ascii=False),
+            "review": json.dumps({k: rc[k] for k in ("done", "changed", "fixes", "doubts", "queued")}),
+            "review_error": D.meta_get(conn, "review_error"),
         }
         ex.executemany("INSERT INTO meta(k, v) VALUES (?, ?)", list(meta.items()))
         ex.commit()

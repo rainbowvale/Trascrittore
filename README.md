@@ -10,6 +10,8 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
 - Nella web-app: calendario, lettura giorno per giorno, ricerca nei testi e nei vocali
   (con filtri per tipo, persone e periodo), export del giorno o del mese in TXT, Markdown
   o Word. Si usa anche dal telefono.
+- Facoltativo: Claude rilegge le trascrizioni e corregge le parole capite male da Whisper
+  (vedi [Revisione con Claude](#revisione-con-claude)).
 - Ogni giorno una copia dell'archivio va sul server: se il Mac si rompe o si cambia, si
   riparte da lì (vedi [Backup e cambio di Mac](#backup-e-cambio-di-mac)).
 
@@ -27,7 +29,9 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
  │   → data/media/…          (vocali .ogg)   │          │   PHP + JS, login SSO di home│
  │ Whisper large-v3-turbo su GPU (MLX)       │          │ backups/trascrittore/        │
  │   → trascrizioni nell'archivio            │          │   archivio-<data>.sqlite.gz  │
- └───────────────────────────────────────────┘          └──────────────────────────────┘
+ │ Claude via API (facoltativo, solo testo)  │          └──────────────────────────────┘
+ │   → correzioni alle trascrizioni          │
+ └───────────────────────────────────────────┘
 ```
 
 1. **Aggiornamento da Telegram.** Una volta al giorno, dopo le 06:00, scarica i messaggi
@@ -39,10 +43,13 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
    del tempo reale). Niente servizi cloud, niente costi, l'audio non esce dal Mac.
    Un filtro toglie le «allucinazioni» tipiche di Whisper in italiano (es. «Sottotitoli
    creati dalla comunità Amara.org»).
-3. **Pubblicazione.** Dall'archivio si crea una copia di sola lettura con l'indice di
+3. **Revisione (facoltativa).** Claude rilegge le trascrizioni dei giorni già chiusi e
+   segnala solo correzioni mirate e punti incerti. I risultati arrivano entro qualche ora e
+   li raccoglie il giro successivo.
+4. **Pubblicazione.** Dall'archivio si crea una copia di sola lettura con l'indice di
    ricerca e la si carica sul server, al posto della precedente. Durante una
    trascrizione lunga, come la prima, la copia si aggiorna ogni 20 minuti.
-4. **Backup.** Alla fine del giro, se l'archivio è cambiato (di solito una volta al
+5. **Backup.** Alla fine del giro, se l'archivio è cambiato (di solito una volta al
    giorno), una copia compressa e verificata va sul server, fuori dal sito.
 
 Il job di launchd parte ogni ora e al login. Se il Mac dormiva o era spento, recupera al
@@ -102,14 +109,15 @@ scripts/install_launchd.sh --remove   # lo toglie
 | Comando | Cosa fa |
 |---|---|
 | `./trascrittore status` | riepilogo: periodo, messaggi, vocali, coda, ultimo aggiornamento, errori |
-| `./trascrittore run` | giro completo adesso: Telegram, trascrizioni, pubblicazione |
+| `./trascrittore run` | giro completo adesso: Telegram, trascrizioni, revisione, backup, pubblicazione |
 | `./trascrittore sync [--since AAAA-MM-GG]` | solo l'aggiornamento da Telegram (con `--since` rilegge da quella data) |
 | `./trascrittore transcribe [--limit N]` | solo le trascrizioni in coda |
 | `./trascrittore publish` | ricrea e carica la copia per la web-app |
 | `./trascrittore backup` | carica subito un backup dell'archivio sul server |
 | `./trascrittore restore --check` | scarica l'ultimo backup e lo verifica, senza toccare niente |
 | `./trascrittore restore [--date AAAA-MM-GG] [--force]` | rimette l'archivio dal backup (con `--force` sostituisce quello esistente, che resta in `data/`) |
-| `./trascrittore retry` | rimette in coda i vocali non scaricati o non trascritti |
+| `./trascrittore review` | revisione con Claude: riepilogo e stima dei costi (vedi [sotto](#revisione-con-claude)) |
+| `./trascrittore retry` | rimette in coda i vocali non scaricati o non trascritti e le revisioni non riuscite |
 | `./trascrittore chats` | elenca le conversazioni dell'account (per trovare il nome esatto) |
 | `./trascrittore login` | accesso a Telegram e scelta della chat |
 
@@ -131,15 +139,95 @@ Log: `data/logs/trascrittore.log` (worker) e `data/logs/launchd.log` (avvii auto
 - `backup`: `remote_dir` (cartella sul server, relativa alla home e fuori da
   `public_html`; predefinita `backups/trascrittore`), `keep_days` (14), `keep_months` (12),
   `enabled` (`true`). Usa lo stesso accesso SSH di `publish`.
+- `review`: `enabled` (revisione automatica dei giorni nuovi, predefinito `false`),
+  `model` (`claude-opus-5-5`), `effort` (`medium`), `since` (primo giorno della revisione
+  automatica), `context` (due righe sul gruppo e sui nomi per Claude; se vuoto usa
+  `transcription.initial_prompt`), `api_key` (la scrive `./trascrittore review --key`).
+
+## Revisione con Claude
+
+Whisper a volte sbaglia nomi, parole rare o frasi dette male. Claude rilegge ogni giornata
+già chiusa, con i messaggi scritti intorno come contesto, e risponde solo con correzioni
+mirate (parola sbagliata → parola giusta, con il motivo) e con i punti che restano incerti.
+Non riscrive le frasi e non tocca lo stile, il dialetto o la punteggiatura.
+
+- La trascrizione di Whisper resta nell'archivio: la correzione è un livello in più.
+- Nella web-app le parole corrette sono evidenziate in verde: toccandole si vede che cosa
+  aveva scritto Whisper e perché è cambiata. I punti incerti sono sottolineati a puntini.
+  «Mostra il testo di Whisper» fa vedere l'originale.
+- La ricerca trova sia le parole corrette sia quelle di Whisper. Gli export usano il testo
+  corretto, con «(?)» dopo i punti incerti.
+- Le richieste passano dalla Batch API di Anthropic, che costa la metà. I risultati di
+  solito arrivano entro un'ora (al massimo in 24) e il giro successivo li raccoglie da solo.
+- Ad Anthropic va solo il testo: i messaggi del giorno e gli ultimi 12 prima di quel
+  giorno, con i nomi di chi scrive. Mai l'audio. Anthropic non usa i dati mandati tramite
+  API per addestrare i modelli.
+- Costi indicativi con `claude-opus-5-5`: circa 1 $ per un mese di vocali, circa 17 $ per
+  tutti i circa 4.000 vocali da aprile 2025, poi pochi centesimi al giorno.
+  `./trascrittore review` mostra la stima aggiornata, che dopo il primo invio usa i
+  consumi misurati.
+
+**Collegare Claude.** Serve un account sulla Console di Anthropic
+(<https://platform.claude.com>), separato dall'abbonamento a Claude, con del credito in
+Billing. Si collega in uno di questi due modi, dal proprio Terminale.
+
+- Accesso dal browser, senza chiavi da copiare:
+
+  ```bash
+  brew install anthropics/tap/ant
+  ant auth login
+  ```
+
+  Si approva nella scheda del browser che si apre. L'accesso scade dopo qualche settimana:
+  da allora la revisione si ferma, con una notifica, finché non si rifà il login.
+
+- Chiave API, creata su <https://platform.claude.com/settings/keys>. Non scade, quindi va
+  meglio per la revisione automatica di tutti i giorni:
+
+  ```bash
+  ./trascrittore review --key
+  ```
+
+  La chiede senza mostrarla e la salva in `config.local.json`, che ha permessi 600 ed è
+  escluso da git.
+
+Poi `./trascrittore review --check` verifica l'accesso senza spendere niente.
+
+> Chi usa Claude Code: se avvisa che il suo `/login` sta per scadere o è scaduto, va
+> rifatto subito. Altrimenti Claude Code può passare da solo all'accesso di
+> `ant auth login`, e la conversazione verrebbe mandata all'organizzazione della Console e
+> fatturata lì.
+
+**Uso.**
+
+| Comando | Cosa fa |
+|---|---|
+| `./trascrittore review` | riepilogo e stima dei costi di tutti i giorni da rivedere |
+| `./trascrittore review --month 2025-04 --wait` | manda un mese, aspetta i risultati e aggiorna la web-app |
+| `./trascrittore review --from AAAA-MM-GG --to AAAA-MM-GG` | manda un periodo |
+| `./trascrittore review --all` | manda tutti i giorni ancora da rivedere |
+| `./trascrittore review --estimate --all` | solo la stima, senza mandare niente (va con ogni scelta dei giorni) |
+| `./trascrittore review --model claude-sonnet-5-5 --month …` | usa un altro modello per questo invio |
+| `./trascrittore review --cancel` | ferma la revisione in corso |
+
+Senza `--wait` i risultati li raccoglie il giro automatico successivo, oppure un nuovo
+`./trascrittore review`. Si rivedono solo i giorni chiusi, mai quello in corso. Se un
+vocale viene ritrascritto, la sua revisione si azzera e torna da fare.
+
+**Revisione automatica.** Con `"review": {"enabled": true}` in `config.local.json`, ogni
+giro manda in revisione i giorni chiusi non ancora rivisti: tutti, oppure solo quelli da
+`review.since` in poi. Se l'arretrato non è ancora stato rivisto, il primo giro lo manda
+tutto.
 
 ## Backup e cambio di Mac
 
 | | Mac (`data/`) | Server |
 |---|---|---|
-| Archivio: messaggi, trascrizioni, mittenti | `archivio.sqlite` | un backup al giorno in `~/backups/trascrittore/` |
+| Archivio: messaggi, trascrizioni, revisioni di Claude, mittenti | `archivio.sqlite` | un backup al giorno in `~/backups/trascrittore/` |
 | Copia per la web-app (sola lettura) | `publish/` | `trascrittore_app/var/` |
 | Vocali (audio) | `media/` | no: restano su Telegram e si riscaricano |
 | Sessione Telegram e credenziali | `telegram.session`, `config.local.json` | mai |
+| Accesso a Claude | chiave in `config.local.json` o login di `ant` in `~/.config/anthropic/` | mai |
 
 Il backup è un file `archivio-AAAA-MM-GG.sqlite.gz`, in una cartella con permessi 700
 fuori dal sito, raggiungibile solo via SSH. Arriva come `.part` e prende il nome definitivo
@@ -163,6 +251,9 @@ rischiano che Telegram la revochi. Sul nuovo si rilanciano `scripts/setup.sh` e
 3. `./trascrittore restore`: scarica l'ultimo backup, lo verifica e lo mette in `data/`.
 4. `./trascrittore login`: nuovo accesso a Telegram, perché la sessione non è nel backup.
    Alla fine propone di attivare l'avvio automatico.
+5. Se si usa la revisione con Claude: di nuovo `ant auth login` oppure
+   `./trascrittore review --key` (le revisioni già fatte sono nel backup), più la sezione
+   `review` di `config.local.json`.
 
 Il primo giro scarica solo i messaggi arrivati dopo il backup. I vocali già trascritti non
 servono più: la trascrizione è nel backup. Se il backup mancasse si riparte da zero: il
@@ -184,7 +275,7 @@ In locale serve `webapp/lib/config.php` con `'enabled' => false` (vedi
 Struttura:
 
 ```
-worker/trascrittore/   worker Python: telegram_sync, transcribe, publish, backup, db, config
+worker/trascrittore/   worker Python: telegram_sync, transcribe, review, publish, backup, db, config
 webapp/                web-app PHP (index.php, api/, assets/, lib/), versione in VERSION
 scripts/               setup, deploy, launchd, dati di prova
 trascrittore           comando da terminale (usa .venv)

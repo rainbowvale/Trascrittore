@@ -73,9 +73,10 @@ $tot->execute($params);
 $total = (int) $tot->fetchColumn();
 
 // snippet() marca le parole trovate con due caratteri dell'area privata Unicode:
-// si sostituiscono con <mark> DOPO l'escape dell'HTML.
+// si sostituiscono con <mark> DOPO l'escape dell'HTML. Colonna -1: il pezzo viene dalla colonna
+// dove c'è la parola (di solito il testo corretto; la trascrizione di Whisper se solo lì).
 $st = $db->prepare("SELECT m.id, m.day, m.time, m.sender, m.sender_key, m.kind, m.duration,
-                           snippet(fts, 0, char(57344), char(57345), '…', 28) AS snip
+                           snippet(fts, -1, char(57344), char(57345), '…', 28) AS snip
                     FROM fts JOIN messages m ON m.id = fts.rowid
                     WHERE $cond ORDER BY m.ts $order, m.id $order LIMIT ? OFFSET ?");
 $i = 1;

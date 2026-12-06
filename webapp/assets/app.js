@@ -51,6 +51,7 @@
     clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
     check: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m22 4-10 10.01-3-3"/>',
     alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+    sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/>',
   };
   const ico = (name, size = 16, sw = 2) => `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">${P[name]}</svg>`;
 
@@ -314,6 +315,16 @@
       if (t.t_failed) notes.push(`${plural(t.t_failed, 'non riuscito', 'non riusciti')}.`);
       if (notes.length) voices += `<p class="small">${notes.join(' ')}</p>`;
     }
+    let review = '';
+    const rv = s.meta.review;
+    if (s.meta.review_error) {
+      review = '<p class="small warn-line">Ultima revisione con l\'AI non riuscita: si riprova da sola al prossimo giro.</p>';
+    } else if (rv && rv.done) {
+      review = `<p class="small">Rivisti dall'AI: ${plural(rv.done, 'vocale', 'vocali')}, con ${plural(rv.fixes, 'correzione', 'correzioni')}`
+        + `${rv.queued ? ` (altri ${fmtNum(rv.queued)} in revisione)` : ''}.</p>`;
+    } else if (rv && rv.queued) {
+      review = `<p class="small">In revisione con l'AI: ${plural(rv.queued, 'vocale', 'vocali')}.</p>`;
+    }
     let backup = '';
     if (s.meta.backup_error) {
       backup = '<p class="small warn-line">Ultimo backup sul server non riuscito: si riprova da solo al prossimo giro.</p>';
@@ -323,7 +334,7 @@
     const ver = body.dataset.version ? `<p class="small">Trascrittore v${esc(body.dataset.version)}</p>` : '';
     return `<section class="card stat ${s.level}" aria-labelledby="stat-title">
       <div class="stat-title" id="stat-title">${ico(s.level === 'ok' ? 'check' : 'alert', 18)}${title}</div>
-      <p>${esc(text)}</p>${extra}${voices}${backup}${ver}
+      <p>${esc(text)}</p>${extra}${voices}${review}${backup}${ver}
     </section>`;
   }
 
@@ -342,9 +353,35 @@
   const partOf = (t) => PARTS.reduce((p, [from, name]) => (t >= from ? name : p), PARTS[0][1]);
   const pendingPill = `<span class="pill-pend">${ico('clock', 12, 2.5)}In coda per la trascrizione</span>`;
 
+  // Trascrizione rivista da Claude: le parole corrette sono evidenziate, i pezzi incerti
+  // sottolineati; un tocco spiega che cosa aveva scritto Whisper (o perché è incerto).
+  function reviewedText(marks) {
+    return marks.map((p) => {
+      if (typeof p === 'string') return linkify(p);
+      if (p.o !== undefined) {
+        return `<mark class="fx" tabindex="0" data-o="${esc(p.o)}" data-r="${esc(p.r || '')}">${esc(p.t)}</mark>`;
+      }
+      return `<span class="dub" tabindex="0" data-d="${esc(p.d || '')}">${esc(p.t)}</span>`;
+    }).join('');
+  }
+
+  function reviewedBlock(m) {
+    const nf = m.marks.filter((p) => p && p.o !== undefined).length;
+    const nd = m.marks.filter((p) => p && p.d !== undefined).length;
+    const what = [nf ? plural(nf, 'correzione', 'correzioni') : '', nd ? plural(nd, 'punto incerto', 'punti incerti') : '']
+      .filter(Boolean).join(' e ');
+    return `<p class="tr rv">${reviewedText(m.marks)}</p>`
+      + (nf ? `<p class="tr og" hidden>${linkify(m.transcript || '')}</p>` : '')
+      + `<div class="rv-foot"><span class="rv-what">${ico('sparkles', 13)}Rivisto dall'AI: ${what}</span>`
+      + (nf ? '<button type="button" class="linkbtn" data-og aria-pressed="false">Mostra il testo di Whisper</button>' : '')
+      + '</div>';
+  }
+
   function transcriptBlock(m) {
     switch (m.tstatus) {
-      case 'done': return `<p class="tr">${linkify(m.transcript || '')}</p>`;
+      case 'done':
+        if (Array.isArray(m.marks) && m.marks.length) return reviewedBlock(m);
+        return `<p class="tr">${linkify(m.review || m.transcript || '')}</p>`;
       case 'empty': return '<p class="tr muted">Nessun parlato riconoscibile.</p>';
       case 'failed': return `<p class="tr fail">${ico('alert', 14)}Trascrizione non riuscita.</p>`;
       default: return '<p class="tr muted">Il testo compare qui dopo il prossimo giro di trascrizione.</p>';
@@ -808,7 +845,61 @@
     }
   });
 
+  // ── Revisione dell'AI: spiegazione delle correzioni e testo originale ─────
+  const tip = document.createElement('div');
+  tip.id = 'tip';
+  tip.setAttribute('role', 'tooltip');
+  tip.hidden = true;
+  document.body.appendChild(tip);
+  let tipFor = null;
+
+  function hideTip() {
+    if (!tipFor) return;
+    tip.hidden = true;
+    tipFor.removeAttribute('aria-describedby');
+    tipFor = null;
+  }
+
+  function showTip(el) {
+    if (tipFor === el) { hideTip(); return; }
+    hideTip();
+    const d = el.dataset;
+    tip.innerHTML = el.classList.contains('fx')
+      ? `<b>Whisper aveva scritto «${esc(d.o)}»</b>${d.r ? `<span>${esc(d.r)}</span>` : ''}`
+      : `<b>Punto incerto</b>${d.d ? `<span>${esc(d.d)}</span>` : ''}`;
+    tip.hidden = false;
+    const r = el.getBoundingClientRect();
+    const vw = document.documentElement.clientWidth;
+    const w = tip.offsetWidth;
+    const h = tip.offsetHeight;
+    const left = Math.max(8, Math.min(r.left + r.width / 2 - w / 2, vw - w - 8));
+    const above = r.bottom + h + 16 > window.innerHeight && r.top > h + 80;
+    tip.style.left = `${left + window.scrollX}px`;
+    tip.style.top = `${(above ? r.top - h - 8 : r.bottom + 8) + window.scrollY}px`;
+    el.setAttribute('aria-describedby', 'tip');
+    tipFor = el;
+  }
+
+  function toggleOriginal(btn) {
+    const box = btn.closest('.voice');
+    const showOrig = btn.getAttribute('aria-pressed') !== 'true';
+    hideTip();
+    $('.tr.rv', box).hidden = showOrig;
+    $('.tr.og', box).hidden = !showOrig;
+    btn.setAttribute('aria-pressed', String(showOrig));
+    btn.textContent = showOrig ? 'Mostra il testo corretto' : 'Mostra il testo di Whisper';
+  }
+
+  document.addEventListener('click', (ev) => {
+    if (tipFor && !ev.target.closest('.fx, .dub, #tip')) hideTip();
+  });
+  window.addEventListener('resize', hideTip);
+
   content.addEventListener('click', (ev) => {
+    const mk = ev.target.closest('.fx, .dub');
+    if (mk) { showTip(mk); return; }
+    const og = ev.target.closest('[data-og]');
+    if (og) { toggleOriginal(og); return; }
     const more = ev.target.closest('#more');
     if (more) { loadMore(more); return; }
     if (ev.target.closest('[data-reset]')) applyFilter(NO_FILTERS);
@@ -848,6 +939,7 @@
 
   // ── Navigazione ───────────────────────────────────────────────────────────
   function route() {
+    hideTip();
     const raw = location.hash.replace(/^#\/?/, '');
     let m;
     if ((m = raw.match(/^d\/(\d{4}-\d{2}-\d{2})(?:\/m(\d+))?$/))) return showDay(m[1], m[2] ? Number(m[2]) : null);
@@ -862,6 +954,12 @@
   }
 
   document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && tipFor) { const el = tipFor; hideTip(); el.focus(); return; }
+    if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches && ev.target.matches('.fx, .dub')) {
+      ev.preventDefault();
+      showTip(ev.target);
+      return;
+    }
     if (ev.key === 'Escape' && side.classList.contains('open')) { closeSide(); return; }
     if (ev.target.closest('input, textarea, select') || ev.metaKey || ev.ctrlKey || ev.altKey) return;
     if (ev.key === '/' && state.days.length) {

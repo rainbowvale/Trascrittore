@@ -208,6 +208,176 @@ def test_backup_snapshot_and_unpack():
         assert not (Path(_tmp) / "x.sqlite").exists() and not (Path(_tmp) / "x.sqlite.tmp").exists()
 
 
+def test_db_migration():
+    path = Path(_tmp) / "vecchio.sqlite"
+    c = sqlite3.connect(path)
+    c.executescript(D.SCHEMA)          # tabelle della prima versione, senza le colonne della revisione
+    c.execute("INSERT INTO meta VALUES ('schema_version', '1')")
+    c.commit()
+    c.close()
+    for _ in range(2):                 # la seconda volta non cambia niente
+        conn = D.connect(path)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+        assert {name for name, _ in D.REVIEW_COLUMNS} <= cols
+        assert D.meta_get(conn, "schema_version") == D.SCHEMA_VERSION
+        conn.close()
+
+
+def test_review_apply_edits():
+    from trascrittore import review as R
+
+    text = ("Allora, andiamo a Sisi domani. Sì, a Sisi. Poi passiamo dall'atto del colle, il lago di garda "
+            "è bello. Boh, il fragolino zaffo.")
+    e = R.apply_edits(text, [
+        {"originale": "a Sisi", "corretto": "ad Assisi", "motivo": "città"},        # vale due volte
+        {"originale": "dall'atto", "corretto": "dall'alto", "motivo": "senso"},
+        {"originale": "garda", "corretto": "Garda", "motivo": "nome del lago"},
+        {"originale": "di garda", "corretto": "di Garda", "motivo": "sovrapposta"},  # già corretta
+        {"originale": "non c'è", "corretto": "x", "motivo": "non compare"},
+        {"originale": "Sisi", "corretto": "Sisi", "motivo": "uguale"},
+        {"originale": "ago", "corretto": "x", "motivo": "solo dentro «lago»"},
+    ], [
+        {"testo": "il fragolino zaffo", "nota": "non si capisce"},
+        {"testo": "a Sisi", "nota": "già corretto"},
+    ])
+    assert e.text == ("Allora, andiamo ad Assisi domani. Sì, ad Assisi. Poi passiamo dall'alto del colle, il lago "
+                      "di Garda è bello. Boh, il fragolino zaffo.")
+    assert (e.fixes, e.doubts, e.skipped) == (4, 1, 5)
+    assert "".join(m if isinstance(m, str) else m["t"] for m in e.marks) == e.text
+    assert {"t": "ad Assisi", "o": "a Sisi", "r": "città"} in e.marks
+    assert {"t": "fragolino zaffo", "d": "non si capisce"} not in e.marks       # il dubbio comprende «il»
+    assert {"t": "il fragolino zaffo", "d": "non si capisce"} in e.marks
+    loose = R.apply_edits("vado al bar centrale", [{"originale": "bar   CENTRALE", "corretto": "Bar Centrale",
+                                                   "motivo": "nome del locale"}], [])
+    assert loose.text == "vado al Bar Centrale" and loose.fixes == 1
+    nothing = R.apply_edits("ciao a tutti", [], [])
+    assert nothing.text == "ciao a tutti" and nothing.marks is None
+
+
+def test_review_flow():
+    from types import SimpleNamespace as NS
+
+    from trascrittore import review as R
+
+    cfg = C.load()
+    cfg["review"]["context"] = "Amici di lunga data: Anna, Bruno e Carla."
+    conn = D.connect(Path(_tmp) / "revisione-prova.sqlite")
+    names = {111: "Anna", 222: "Bruno", 333: "Carla"}
+
+    def add(mid, when, uid, transcript=None, **kw):
+        if transcript is not None:
+            kw["media"] = doc("audio/ogg", [types.DocumentAttributeAudio(duration=30, voice=True)])
+        rec = T.message_record(msg(mid, date=when, uid=uid, **kw), CHAT, TZ, {"voice", "video_note"})
+        rec["sender_name"] = names[uid]
+        D.upsert_message(conn, rec)
+        if transcript is not None:
+            conn.execute("UPDATE messages SET media_status = 'downloaded', transcript_status = 'done', "
+                         "transcript = ? WHERE chat_id = ? AND id = ?", (transcript, CHAT, mid))
+
+    utc = timezone.utc
+    add(30, datetime(2025, 4, 30, 18, 0, tzinfo=utc), 333, message="Domani gita al lago!")
+    add(31, datetime(2025, 5, 1, 8, 0, tzinfo=utc), 111, message="Buongiorno, si parte alle 10")
+    add(32, datetime(2025, 5, 1, 8, 5, tzinfo=utc), 222, "Ok, allora ci vediamo a Sisi davanti al bar centrale.")
+    add(33, datetime(2025, 5, 1, 8, 7, tzinfo=utc), 111, "Perfetto, porto io il fragolino zaffo.")
+    add(34, datetime(2025, 5, 2, 9, 0, tzinfo=utc), 333, "Che bella giornata ieri.")
+    add(35, datetime(2025, 5, 3, 9, 0, tzinfo=utc), 222, "Stasera pizza?")
+    add(36, datetime.now(utc), 111, "Vocale di oggi: la giornata non è finita.")
+    D.meta_set(conn, "chat_id", str(CHAT))
+    D.meta_set(conn, "chat_title", "Prova")
+    conn.commit()
+
+    assert R.pending_days(conn, cfg) == ["2025-05-01", "2025-05-02", "2025-05-03"]    # oggi no
+    assert R.pending_days(conn, cfg, "2025-05-02", "2025-05-02") == ["2025-05-02"]
+    req = R.build_requests(conn, cfg, ["2025-05-01"])[0]
+    assert req["custom_id"] == "giorno-2025-05-01" and req["targets"] == {"2": 32, "3": 33}
+    prompt = req["params"]["messages"][0]["content"]
+    assert prompt.startswith("Giornata: giovedì 1 maggio 2025.")
+    assert "- 30/04 20:00 Carla: Domani gita al lago!" in prompt          # contesto del giorno prima
+    assert "[1] 10:00 Anna: Buongiorno, si parte alle 10" in prompt
+    assert "[2] 10:05 Bruno — vocale DA RIVEDERE:\nOk, allora ci vediamo a Sisi" in prompt
+    assert "Anna, Bruno e Carla" in req["params"]["system"]
+    assert req["params"]["output_config"] == {"effort": "medium",
+                                              "format": {"type": "json_schema", "schema": R.SCHEMA}}
+    est = R.estimate(conn, cfg, R.pending_days(conn, cfg))
+    assert (est["days"], est["notes"], est["measured"]) == (3, 4, False) and est["cost"] > 0
+
+    class Batches:
+        status, found = "in_progress", []
+
+        def create(self, requests):
+            self.sent = requests
+            return NS(id="msgbatch_prova")
+
+        def retrieve(self, batch_id):
+            return NS(processing_status=self.status,
+                      request_counts=NS(processing=1, succeeded=2, errored=0, canceled=0, expired=0))
+
+        def results(self, batch_id):
+            return iter(self.found)
+
+    fake = NS(messages=NS(batches=Batches()))
+    sent = R.submit(conn, cfg, R.pending_days(conn, cfg), client=fake)
+    assert sent == {"id": "msgbatch_prova", "days": 3, "notes": 4, "model": "claude-opus-5-5"}
+    assert len(fake.messages.batches.sent) == 3
+    assert conn.execute("SELECT COUNT(*) FROM messages WHERE review_status = 'queued'").fetchone()[0] == 4
+    try:
+        R.submit(conn, cfg, ["2025-05-01"], client=fake)
+    except R.ReviewError:
+        pass
+    else:
+        raise AssertionError("secondo invio accettato con un lotto ancora in corso")
+    assert R.collect(conn, cfg, client=fake)["ended"] is False
+
+    def answer(payload, stop="end_turn"):
+        return NS(type="succeeded", message=NS(
+            stop_reason=stop, usage=NS(input_tokens=2000, output_tokens=500, cache_creation_input_tokens=0,
+                                       cache_read_input_tokens=0),
+            content=[NS(type="thinking", thinking=""), NS(type="text", text=json.dumps(payload))]))
+
+    fake.messages.batches.status = "ended"
+    fake.messages.batches.found = [
+        NS(custom_id="giorno-2025-05-01", result=answer({
+            "correzioni": [{"n": 2, "originale": "a Sisi", "corretto": "ad Assisi", "motivo": "luogo dell'incontro"},
+                           {"n": 3, "originale": "non c'è", "corretto": "x", "motivo": "non compare"}],
+            "dubbi": [{"n": 3, "testo": "fragolino zaffo", "nota": "non si capisce"}]})),
+        NS(custom_id="giorno-2025-05-02", result=answer({}, stop="refusal")),
+        NS(custom_id="giorno-2025-05-03", result=NS(type="errored", error=NS(
+            type="error", error=NS(type="overloaded_error", message="Overloaded")))),
+    ]
+    res = R.collect(conn, cfg, client=fake)
+    assert (res["done"], res["changed"], res["fixes"], res["doubts"], res["skipped"]) == (2, 1, 1, 1, 1)
+    assert (res["failed"], res["retry"]) == (1, 1)
+    assert abs(res["cost"] - 0.5 * (4000 * 4.0 + 1000 * 20.0) / 1e6) < 1e-12
+    row = conn.execute("SELECT * FROM messages WHERE id = 32").fetchone()
+    assert row["review_status"] == "done" and row["review_fixes"] == 1 and row["review_model"] == "claude-opus-5-5"
+    assert row["review_text"] == "Ok, allora ci vediamo ad Assisi davanti al bar centrale."
+    assert json.loads(row["review_marks"])[1] == {"t": "ad Assisi", "o": "a Sisi", "r": "luogo dell'incontro"}
+    row = conn.execute("SELECT * FROM messages WHERE id = 33").fetchone()
+    assert row["review_text"] is None and row["review_doubts"] == 1
+    assert json.loads(row["review_marks"])[1] == {"t": "fragolino zaffo", "d": "non si capisce"}
+    status = dict(conn.execute("SELECT id, review_status FROM messages WHERE id IN (34, 35, 36)").fetchall())
+    assert status == {34: "failed", 35: None, 36: None}
+    assert R.in_flight(conn) is None and R.collect(conn, cfg, client=fake) is None
+    assert R.pending_days(conn, cfg) == ["2025-05-03"]
+    c = R.counts(conn)
+    assert (c["done"], c["changed"], c["fixes"], c["doubts"], c["failed"], c["batches"]) == (2, 1, 1, 1, 1, 1)
+    assert R.estimate(conn, cfg, ["2025-05-03"])["measured"]
+
+    out = Path(_tmp) / "pubblicato-revisione.sqlite"
+    P.build(conn, cfg, out)
+    ex = sqlite3.connect(out)
+    assert ex.execute("SELECT review, marks IS NOT NULL FROM messages WHERE id = 32").fetchone() == \
+        ("Ok, allora ci vediamo ad Assisi davanti al bar centrale.", 1)
+    assert ex.execute("SELECT review, marks IS NOT NULL FROM messages WHERE id = 33").fetchone() == (None, 1)
+    find = lambda w: [r[0] for r in ex.execute("SELECT rowid FROM fts WHERE fts MATCH ?", (f'"{w}"',))]  # noqa: E731
+    assert find("Assisi") == [32] and find("Sisi") == [32]       # parola corretta e parola di Whisper
+    assert json.loads(dict(ex.execute("SELECT k, v FROM meta"))["review"])["fixes"] == 1
+
+    conn.execute("UPDATE messages SET transcript = 'nuovo testo', " + D.REVIEW_RESET + " WHERE id = 32")
+    assert tuple(conn.execute("SELECT review_status, review_text, review_marks FROM messages WHERE id = 32")
+                 .fetchone()) == (None, None, None)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

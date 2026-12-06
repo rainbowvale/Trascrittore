@@ -30,7 +30,7 @@ if ($db === null) tr_json(['error' => 'Archivio non ancora pubblicato'], 404);
 $meta = tr_meta($db);
 $chat = (string) ($meta['chat_title'] ?? 'Chat');
 
-$st = $db->prepare("SELECT day, time, sender, kind, text, transcript, tstatus, duration, fwd, extra
+$st = $db->prepare("SELECT day, time, sender, kind, text, transcript, tstatus, duration, fwd, extra, review, marks
                     FROM messages WHERE $where ORDER BY ts, id");
 $st->execute([$arg]);
 
@@ -55,12 +55,24 @@ function tr_kind_label(array $m): string {
     }
 }
 
+/** Trascrizione da esportare: quella corretta da Claude se c'è, con «(?)» dopo i pezzi incerti. */
+function tr_transcript(array $m): string {
+    $marks = $m['marks'] ? json_decode((string) $m['marks'], true) : null;
+    if (!is_array($marks)) return (string) ($m['review'] ?? $m['transcript']);
+    $out = '';
+    foreach ($marks as $p) {
+        if (is_string($p)) { $out .= $p; continue; }
+        $out .= (string) ($p['t'] ?? '') . (isset($p['d']) ? ' (?)' : '');
+    }
+    return $out;
+}
+
 /** Testo del messaggio: trascrizione per i vocali, testo/didascalia per il resto. */
 function tr_body(array $m): string {
     $parts = [];
     if (in_array($m['kind'], ['voice', 'video_note'], true)) {
         $parts[] = match ($m['tstatus']) {
-            'done'    => (string) $m['transcript'],
+            'done'    => tr_transcript($m),
             'empty'   => '[nessun parlato riconoscibile]',
             'failed'  => '[trascrizione non riuscita]',
             default   => '[trascrizione in attesa]',

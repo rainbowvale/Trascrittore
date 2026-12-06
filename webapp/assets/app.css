@@ -26,6 +26,9 @@
   --warn-bg: #FEF3C7;
   --warn-fg: #92400E;
   --err: #B91C1C;
+  --fx-bg: rgba(22, 163, 74, 0.13);
+  --fx-bg-on: rgba(22, 163, 74, 0.26);
+  --fx-line: #16A34A;
   --radius: 16px;
   --radius-btn: 12px;
   /* colori delle persone: tutti ≥ 4,5:1 sul bianco, anche come sfondo del testo bianco */
@@ -278,6 +281,35 @@ a.btn-icon:hover { background: var(--bg); color: var(--text); text-decoration: n
 .tr { margin: 10px 0 0; line-height: 1.65; color: var(--text-body); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tr.muted { font-size: 14px; color: var(--text-3); white-space: normal; }
 .tr.fail { display: flex; align-items: center; gap: 6px; font-size: 14px; color: var(--err); white-space: normal; }
+
+/* Revisione dell'AI: parole corrette evidenziate in verde, pezzi incerti sottolineati */
+.tr mark.fx {
+  padding: 0 1px; border-radius: 3px; background: var(--fx-bg); color: inherit;
+  box-shadow: inset 0 -1.5px 0 var(--fx-line); cursor: pointer;
+}
+.tr mark.fx:hover, .tr mark.fx[aria-describedby] { background: var(--fx-bg-on); }
+.tr .dub {
+  border-radius: 3px; cursor: pointer;
+  text-decoration: underline dotted var(--warn); text-decoration-thickness: 2px; text-underline-offset: 4px;
+}
+.tr .dub:hover, .tr .dub[aria-describedby] { background: var(--warn-bg); }
+.rv-foot {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 12px;
+  margin-top: 6px; font-size: 12px; color: var(--text-3);
+}
+.rv-what { display: inline-flex; align-items: center; gap: 6px; padding: 4px 0; }
+.rv-what svg { color: var(--fx-line); }
+.linkbtn {
+  padding: 4px 0; border: 0; background: none; font-size: inherit; font-weight: 500; color: var(--accent);
+}
+.linkbtn:hover { color: var(--accent-hover); text-decoration: underline; }
+#tip {
+  position: absolute; z-index: 30; width: max-content; max-width: min(300px, calc(100vw - 16px));
+  padding: 10px 12px; border-radius: 10px; background: var(--text); color: #FFFFFF;
+  font-size: 13px; line-height: 1.45; box-shadow: 0 8px 24px rgba(17, 24, 39, 0.18);
+}
+#tip b { display: block; font-weight: 600; overflow-wrap: anywhere; }
+#tip span { display: block; margin-top: 2px; color: rgba(255, 255, 255, 0.78); }
 .pill-pend {
   display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 99px;
   background: var(--warn-bg); color: var(--warn-fg); font-size: 12px; font-weight: 600;

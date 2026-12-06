@@ -7,13 +7,15 @@
     ./trascrittore publish      aggiorna la web-app sul server
     ./trascrittore backup       copia subito l'archivio sul server
     ./trascrittore restore      riporta l'archivio dal backup sul server (es. su un Mac nuovo)
-    ./trascrittore run          ciclo completo (sync → trascrizione → backup → pubblicazione)
+    ./trascrittore review       revisione delle trascrizioni con Claude (stima, invio, risultati)
+    ./trascrittore run          ciclo completo (sync → trascrizione → revisione → backup → pubblicazione)
     ./trascrittore status       riepilogo dell'archivio
-    ./trascrittore retry        rimette in coda i vocali non riusciti
+    ./trascrittore retry        rimette in coda i vocali (e le revisioni) non riusciti
 
 Il servizio di macOS (launchd) lancia ogni ora «run --if-due»: l'aggiornamento parte una
 volta al giorno, dopo l'ora indicata in daily_time, appena il Mac è acceso e sveglio.
-Alla fine del giro, se l'archivio è cambiato, ne carica una copia sul server.
+A ogni giro raccoglie le revisioni di Claude arrivate e, se review.enabled è attivo, manda
+in revisione i giorni nuovi. Alla fine, se l'archivio è cambiato, ne carica una copia sul server.
 """
 from __future__ import annotations
 
@@ -285,6 +287,36 @@ def do_backup(conn, cfg: dict) -> bool:
     return True
 
 
+def do_review(conn, cfg: dict) -> bool:
+    """Revisione con Claude: applica i risultati arrivati e, se è attiva, manda i giorni nuovi."""
+    from . import review as R
+
+    if R.in_flight(conn) is None and not R.configured(cfg):
+        return True
+    try:
+        client = R.make_client(cfg)
+        res = R.collect(conn, cfg, client=client)
+        if res and res.get("ended") and not res.get("already"):
+            mark_dirty(conn)
+        if R.configured(cfg) and R.in_flight(conn) is None:
+            days = R.pending_days(conn, cfg, first=cfg["review"].get("since") or None)
+            if days:
+                R.submit(conn, cfg, days, client=client)
+    except R.ReviewError as exc:
+        log.error("%s", exc)
+        D.meta_set(conn, "review_error", str(exc))
+        D.meta_set(conn, "review_error_at", D.now_iso())
+        conn.commit()
+        mark_dirty(conn)      # la web-app lo segnala
+        _notify_throttled(conn, cfg, str(exc))
+        return False
+    if D.meta_get(conn, "review_error"):
+        D.meta_set(conn, "review_error", None)
+        D.meta_set(conn, "review_error_at", None)
+        mark_dirty(conn)
+    return True
+
+
 def cmd_sync(args) -> int:
     cfg = C.load()
     since = None
@@ -356,6 +388,9 @@ def _run(args, cfg: dict) -> int:
             if can_publish:
                 do_publish(conn, cfg)
 
+    if can_publish:
+        do_review(conn, cfg)
+
     from . import backup as B
     if can_publish and B.configured(cfg) and B.due(conn):
         do_backup(conn, cfg)
@@ -363,7 +398,8 @@ def _run(args, cfg: dict) -> int:
 
     if can_publish and (args.publish or D.meta_get(conn, "publish_pending")):
         do_publish(conn, cfg)
-    return 1 if any(D.meta_get(conn, k) for k in ("last_error", "publish_error", "backup_error")) else 0
+    return 1 if any(D.meta_get(conn, k) for k in ("last_error", "publish_error", "backup_error",
+                                                  "review_error")) else 0
 
 
 def cmd_status(args) -> int:
@@ -405,6 +441,171 @@ def cmd_status(args) -> int:
     berr = D.meta_get(conn, "backup_error")
     if berr:
         print(f"  ⚠ backup non riuscito ({when('backup_error_at')}): {berr}")
+    from . import review as R
+    rc = R.counts(conn)
+    if rc["batches"] or R.configured(cfg):
+        line = f"  revisione AI:   {rc['done']} di {rc['transcribed']} vocali rivisti"
+        if rc["done"]:
+            line += f" · {rc['fixes']} correzioni · {rc['doubts']} dubbi"
+        print(line + f" · spesa finora {_usd(rc['cost_usd'])}")
+        row = R.in_flight(conn)
+        if row:
+            sent = datetime.fromisoformat(row["created_at"]).astimezone(tz).strftime("%d/%m/%Y %H:%M")
+            print(f"                  in corso: {row['days']} giorni ({row['notes']} vocali) mandati il {sent}")
+        if rc["failed"]:
+            print(f"                  non riusciti: {rc['failed']} (si rimettono in coda con «./trascrittore retry»)")
+        print("                  revisione automatica dei giorni nuovi: "
+              + ("attiva" if R.configured(cfg) else "spenta (review.enabled)"))
+    rerr = D.meta_get(conn, "review_error")
+    if rerr:
+        print(f"  ⚠ revisione non riuscita ({when('review_error_at')}): {rerr}")
+    return 0
+
+
+def _usd(value) -> str:
+    return "non stimabile" if value is None else f"{value:.2f} $".replace(".", ",")
+
+
+def _review_range(args) -> tuple[str | None, str | None]:
+    if args.month:
+        return f"{args.month}-01", f"{args.month}-31"
+    return args.first, args.last
+
+
+def cmd_review(args) -> int:
+    from . import review as R
+
+    cfg = C.load()
+    if args.key:
+        return _review_key(R)
+    if args.check:
+        try:
+            name = R.check_access(cfg)
+        except R.ReviewError as exc:
+            print(f"✖ {exc}")
+            return 1
+        print(f"✔ Claude risponde: l'accesso funziona (modello {name}).\n"
+              "  Il credito si verifica solo con la prima revisione vera.")
+        return 0
+    if args.month and (args.first or args.last):
+        print("Indica un mese (--month) oppure un periodo (--from/--to), non tutti e due.")
+        return 2
+    if not C.DB_PATH.exists():
+        print("Archivio non ancora creato: prima «./trascrittore login» e «./trascrittore run».")
+        return 1
+    conn = D.connect(C.DB_PATH)
+    try:
+        if args.cancel:
+            bid = R.cancel(conn, cfg)
+            print("Nessuna revisione in corso." if bid is None else
+                  "Revisione fermata: quello che Claude ha già fatto si applica al prossimo giro, "
+                  "il resto torna da rivedere.")
+            return 0
+        if R.in_flight(conn) is not None:
+            return _review_collect(R, conn, cfg, args.wait)
+        first, last = _review_range(args)
+        if not (first or last or args.all):
+            return _review_summary(R, conn, cfg, args.model)
+        days = R.pending_days(conn, cfg, first, last)
+        if not days:
+            print("In questo periodo non c'è niente da rivedere (i vocali sono già rivisti, "
+                  "oppure il giorno non è ancora finito).")
+            return 0
+        est = R.estimate(conn, cfg, days, args.model)
+        print(f"Da rivedere: {est['days']} giorni, {est['notes']} vocali. Modello {est['model']}, "
+              f"costo stimato {_usd(est['cost'])}" + ("" if est["measured"] else " (stima di massima)") + ".")
+        if args.estimate:
+            return 0
+        with run_lock():
+            sent = R.submit(conn, cfg, days, model=args.model)
+        if not sent:
+            print("Niente da rivedere.")
+            return 0
+        print("✔ Mandati a Claude. I risultati arrivano di solito in pochi minuti (al massimo in 24 ore) "
+              "e si applicano al prossimo giro automatico.")
+        if args.wait:
+            return _review_collect(R, conn, cfg, True)
+        print("Per aspettarli qui: ./trascrittore review --wait")
+        return 0
+    except R.ReviewError as exc:
+        print(f"✖ {exc}")
+        return 1
+
+
+def _review_summary(R, conn, cfg: dict, model: str | None) -> int:
+    rc = R.counts(conn)
+    print(f"Revisione con Claude: {rc['done']} di {rc['transcribed']} vocali rivisti"
+          + (f" ({rc['fixes']} correzioni, {rc['doubts']} dubbi)" if rc["done"] else "")
+          + f", spesa finora {_usd(rc['cost_usd'])}.")
+    days = R.pending_days(conn, cfg)
+    if not days:
+        print("Non c'è niente da rivedere.")
+        return 0
+    est = R.estimate(conn, cfg, days, model)
+    print(f"Da rivedere: {est['days']} giorni, {est['notes']} vocali. Con {est['model']} costerebbe "
+          f"{_usd(est['cost'])}" + ("" if est["measured"] else " (stima di massima)") + ".\n"
+          "Per mandarli:  ./trascrittore review --month AAAA-MM   (un mese)\n"
+          "               ./trascrittore review --all             (tutti)")
+    return 0
+
+
+def _review_collect(R, conn, cfg: dict, wait: bool) -> int:
+    def progress(b) -> None:
+        c = b.request_counts
+        ready = c.succeeded + c.errored + c.canceled + c.expired
+        print(f"  … {ready} di {ready + c.processing} giorni pronti", flush=True)
+
+    if wait:
+        print("Aspetto i risultati di Claude (Ctrl-C per smettere: li raccoglie comunque il giro automatico)…")
+    try:
+        res = R.collect(conn, cfg, wait=wait, on_wait=progress if wait else None)
+    except KeyboardInterrupt:
+        print("\nSmesso di aspettare: la revisione continua e il giro automatico ne raccoglie i risultati.")
+        return 0
+    if res is None:
+        print("Nessuna revisione in corso.")
+        return 0
+    if not res["ended"]:
+        print(f"Revisione in corso: {res['done']} di {res['days']} giorni pronti. I risultati si applicano al "
+              "prossimo giro automatico, oppure: ./trascrittore review --wait")
+        return 0
+    if res.get("already"):
+        print("I risultati di questa revisione sono già stati applicati.")
+        return 0
+    t_in, t_out = (f"{res['usage'][k]:,}".replace(",", ".") for k in ("in", "out"))
+    print(f"✔ Revisione finita: {res['done']} vocali rivisti, {res['changed']} con correzioni "
+          f"({res['fixes']} correzioni, {res['doubts']} dubbi). Costo: {_usd(res['cost'])} "
+          f"({t_in} token in entrata, {t_out} in uscita).")
+    if res["failed"]:
+        print(f"  {res['failed']} vocali non riusciti: «./trascrittore retry» li rimette in coda.")
+    if res["retry"]:
+        print(f"  {res['retry']} vocali da rimandare: tornano da rivedere.")
+    mark_dirty(conn)
+    try:
+        with run_lock():
+            do_publish(conn, cfg)
+    except AlreadyRunning:
+        print("La web-app si aggiorna alla fine del giro automatico in corso.")
+    return 0
+
+
+def _review_key(R) -> int:
+    print("Chiave API di Anthropic: si crea su https://platform.claude.com/settings/keys\n"
+          "Resta solo in config.local.json su questo Mac (permessi 600, mai in git).")
+    key = getpass.getpass("Chiave (non viene mostrata mentre scrivi; invio a vuoto per annullare): ").strip()
+    if not key:
+        print("Nessuna modifica.")
+        return 1
+    if not key.startswith("sk-ant-"):
+        print("Non sembra una chiave di Anthropic: comincia con «sk-ant-». Nessuna modifica.")
+        return 2
+    C.save_user_values({"review": {"api_key": key}})
+    try:
+        name = R.check_access(C.load())
+    except R.ReviewError as exc:
+        print(f"Chiave salvata, ma la verifica non è riuscita: {exc}")
+        return 1
+    print(f"✔ Chiave salvata e accettata da Claude (modello {name}).")
     return 0
 
 
@@ -540,8 +741,10 @@ def cmd_retry(args) -> int:
         n2 = conn.execute(
             "UPDATE messages SET transcript_status = 'pending', transcript_attempts = 0 "
             "WHERE transcript_status = 'failed' AND media_status = 'downloaded'").rowcount
+        n3 = conn.execute(
+            "UPDATE messages SET review_status = NULL, review_error = NULL WHERE review_status = 'failed'").rowcount
         conn.commit()
-    print(f"Rimessi in coda: {n1} download e {n2} trascrizioni.")
+    print(f"Rimessi in coda: {n1} download, {n2} trascrizioni e {n3} revisioni.")
     return 0
 
 
@@ -550,6 +753,12 @@ def _day_arg(value: str) -> str:
         return date.fromisoformat(value).isoformat()
     except ValueError:
         raise argparse.ArgumentTypeError("serve una data nel formato AAAA-MM-GG") from None
+
+
+def _month_arg(value: str) -> str:
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", value):
+        raise argparse.ArgumentTypeError("serve un mese nel formato AAAA-MM")
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -574,6 +783,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--force", action="store_true",
                    help="sostituisce l'archivio di questo Mac (che viene messo da parte, non cancellato)")
     p.set_defaults(fn=cmd_restore)
+    p = sub.add_parser("review", help="revisione delle trascrizioni con Claude",
+                       description="Senza opzioni mostra il riepilogo e la stima dei costi; con --month, "
+                                   "--from/--to o --all manda i giorni a Claude.")
+    p.add_argument("--month", type=_month_arg, help="i giorni di un mese (AAAA-MM)")
+    p.add_argument("--from", dest="first", type=_day_arg, help="dal giorno (AAAA-MM-GG)")
+    p.add_argument("--to", dest="last", type=_day_arg, help="fino al giorno (AAAA-MM-GG)")
+    p.add_argument("--all", action="store_true", help="tutti i giorni ancora da rivedere")
+    p.add_argument("--estimate", action="store_true", help="solo la stima dei costi, senza mandare niente")
+    p.add_argument("--wait", action="store_true", help="aspetta i risultati, li applica e aggiorna la web-app")
+    p.add_argument("--model", help="modello diverso da review.model (es. claude-haiku-5-5)")
+    p.add_argument("--cancel", action="store_true", help="ferma la revisione in corso")
+    p.add_argument("--check", action="store_true", help="verifica gratis l'accesso a Claude")
+    p.add_argument("--key", action="store_true", help="salva una chiave API di Anthropic in config.local.json")
+    p.set_defaults(fn=cmd_review)
     p = sub.add_parser("run", help="ciclo completo")
     p.add_argument("--if-due", action="store_true", help="aggiorna da Telegram solo se è il momento")
     p.add_argument("--publish", action="store_true", help="pubblica anche se non c'è nulla di nuovo")

@@ -54,11 +54,11 @@ def configured(cfg: dict) -> bool:
 
 
 def state(conn: sqlite3.Connection) -> str:
-    """Impronta dell'archivio: cambia a ogni aggiornamento da Telegram e a ogni trascrizione."""
+    """Impronta dell'archivio: cambia a ogni aggiornamento da Telegram, trascrizione e revisione."""
     r = conn.execute(
         "SELECT COUNT(*), MAX(id), SUM(transcript_status = 'done'), "
-        "SUM(transcript_status IN ('empty', 'failed')) FROM messages").fetchone()
-    return f"{D.meta_get(conn, 'last_sync_at')}|{r[0]}|{r[1]}|{r[2] or 0}|{r[3] or 0}"
+        "SUM(transcript_status IN ('empty', 'failed')), SUM(review_status = 'done') FROM messages").fetchone()
+    return f"{D.meta_get(conn, 'last_sync_at')}|{r[0]}|{r[1]}|{r[2] or 0}|{r[3] or 0}|{r[4] or 0}"
 
 
 def due(conn: sqlite3.Connection) -> bool:

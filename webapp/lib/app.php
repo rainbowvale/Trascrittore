@@ -53,6 +53,7 @@ function tr_meta(PDO $db): array {
     $m = [];
     foreach ($db->query('SELECT k, v FROM meta') as $r) $m[$r['k']] = $r['v'];
     $m['totals'] = isset($m['totals']) ? (json_decode((string) $m['totals'], true) ?: []) : [];
+    $m['review'] = isset($m['review']) ? (json_decode((string) $m['review'], true) ?: null) : null;
     return $m;
 }
 
