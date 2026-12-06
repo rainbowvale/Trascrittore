@@ -83,7 +83,8 @@ Sottodomini, con cartella personalizzata `public_html/trascrittore_app`. Finché
 l'app risponde su `https://cittadinodelmondo.com/trascrittore_app/`. Quando il sottodominio
 risponde, quel percorso porta lì da solo.
 
-**Avvio automatico.**
+**Avvio automatico.** Alla fine di `./trascrittore login` il programma propone di
+attivarlo. Si può fare anche a mano:
 
 ```bash
 scripts/install_launchd.sh            # installa e avvia subito il primo giro

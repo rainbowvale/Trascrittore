@@ -27,6 +27,7 @@ import sys
 import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import __version__
@@ -192,7 +193,28 @@ def cmd_login(args) -> int:
             T.protect_session_file()
             await client.disconnect()
 
-    return asyncio.run(go())
+    rc = asyncio.run(go())
+    if rc == 0:
+        offer_autostart()
+    return rc
+
+
+LAUNCHD_PLIST = Path.home() / "Library" / "LaunchAgents" / "it.cittadinodelmondo.trascrittore.plist"
+
+
+def offer_autostart() -> None:
+    """Dopo il primo accesso: propone di attivare subito il servizio giornaliero di macOS."""
+    if LAUNCHD_PLIST.exists():
+        print("L'aggiornamento automatico è già attivo: riparte da solo entro un'ora "
+              "(subito con «./trascrittore run»).")
+        return
+    ans = input("\nAttivo adesso l'aggiornamento automatico giornaliero? "
+                "Il primo giro parte subito e scarica tutto l'archivio. [S/n] ").strip().lower()
+    if ans in ("", "s", "si", "sì", "y", "yes"):
+        subprocess.run(["/bin/bash", str(C.ROOT / "scripts" / "install_launchd.sh")], check=False)
+        print("Avanzamento: «./trascrittore status» oppure il log in data/logs/trascrittore.log")
+    else:
+        print("Quando vuoi: scripts/install_launchd.sh")
 
 
 def cmd_chats(args) -> int:
