@@ -13,6 +13,8 @@
   const sideToggle = $('#side-toggle');
   const searchToggle = $('#search-toggle');
   const backLink = $('#back');
+  const settingsLink = $('#settings-link');
+  const live = $('#live');
   const HOME = backLink.getAttribute('href');
   const mqMobile = window.matchMedia('(max-width: 900px)');
 
@@ -52,6 +54,7 @@
     check: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m22 4-10 10.01-3-3"/>',
     alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
     sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/>',
+    settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
   };
   const ico = (name, size = 16, sw = 2) => `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">${P[name]}</svg>`;
 
@@ -132,6 +135,19 @@
     return j;
   }
 
+  // Le uniche scritture: le impostazioni. JSON e stessa origine (il server rifiuta il resto).
+  async function apiPost(path, data) {
+    const r = await fetch(new URL('api/' + path, location.href), {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(data),
+    });
+    if (r.status === 401) { location.reload(); throw new Error('Sessione scaduta: accedi di nuovo.'); }
+    let j;
+    try { j = await r.json(); } catch { throw new Error(`Risposta non valida dal server (${r.status})`); }
+    if (!r.ok) throw new Error(j.error || `Errore ${r.status}`);
+    return j;
+  }
+
   const busy = (on) => content.setAttribute('aria-busy', on ? 'true' : 'false');
   const noticeCard = (text) => `<section class="card notice"><p>${esc(text)}</p></section>`;
   function showError(msg) {
@@ -148,10 +164,10 @@
     }
     const changed = state.view !== v;
     state.view = v;
-    body.classList.remove('v-day', 'v-month', 'v-search', 'has-bar');
+    body.classList.remove('v-day', 'v-month', 'v-search', 'v-settings', 'has-bar');
     body.classList.add('v-' + v);
     const inSearch = v === 'search';
-    if (inSearch) {
+    if (inSearch || v === 'settings') {
       backLink.href = state.lastDay ? '#/d/' + state.lastDay : '#/';
       backLink.setAttribute('aria-label', 'Torna al giorno');
       backLink.title = 'Torna al giorno';
@@ -159,10 +175,14 @@
       backLink.href = HOME;
       backLink.setAttribute('aria-label', 'Torna alla home');
       backLink.title = 'Torna alla home';
+    }
+    if (!inSearch) {
       if (document.activeElement !== qInput) { qInput.value = ''; syncClear(); }
       body.classList.remove('search-open');
       searchToggle.setAttribute('aria-expanded', 'false');
     }
+    if (v === 'settings') settingsLink.setAttribute('aria-current', 'page');
+    else settingsLink.removeAttribute('aria-current');
     sideToggle.innerHTML = ico(inSearch ? 'filters' : 'calendar', 20);
     sideToggle.setAttribute('aria-label', inSearch ? 'Apri i filtri' : 'Apri il calendario');
     if (changed) content.innerHTML = noticeCard('Caricamento…');
@@ -334,7 +354,8 @@
     const ver = body.dataset.version ? `<p class="small">Trascrittore v${esc(body.dataset.version)}</p>` : '';
     return `<section class="card stat ${s.level}" aria-labelledby="stat-title">
       <div class="stat-title" id="stat-title">${ico(s.level === 'ok' ? 'check' : 'alert', 18)}${title}</div>
-      <p>${esc(text)}</p>${extra}${voices}${review}${backup}${ver}
+      <p>${esc(text)}</p>${extra}${voices}${review}${backup}
+      <p class="small"><a href="#/impostazioni">Impostazioni della revisione con l'AI</a></p>${ver}
     </section>`;
   }
 
@@ -591,6 +612,203 @@
     body.classList.add('has-bar');
     window.scrollTo(0, 0);
   }
+
+  // ── Vista: impostazioni della revisione con Claude ────────────────────────
+  // La chiave si salva sul server e non torna mai qui: se ne vedono le ultime quattro cifre.
+  // Il Mac legge le impostazioni a ogni giro, prova la chiave e ne rimanda l'esito.
+  const MODELS = [
+    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', tag: 'Consigliato',
+      note: 'Il più adatto a questo lavoro: attento al contesto, a un costo contenuto.' },
+    { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', note: 'Costa la metà di Opus, un po\' meno attento ai dettagli.' },
+    { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', note: 'Costa pochissimo, ma si lascia sfuggire più errori.' },
+    { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', note: 'Il più potente, al doppio del prezzo di Opus: qui serve di rado.' },
+  ];
+  const EFFORTS = [['low', 'Basso'], ['medium', 'Medio'], ['high', 'Alto']];
+  const usd = (v) => `${Number(v || 0).toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $`;
+  const fmtDate = (day) => utcDate(day).toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+  const conf = { data: null, editKey: false, flash: null };
+
+  function announce(text) {
+    live.textContent = '';
+    setTimeout(() => { live.textContent = text; }, 60);
+  }
+
+  const flash = (where) => (conf.flash && conf.flash.where === where
+    ? `<p class="set-msg${conf.flash.err ? ' err' : ''}">${ico(conf.flash.err ? 'alert' : 'check', 14, 2.5)}${esc(conf.flash.text)}</p>` : '');
+
+  function keyCard(r) {
+    let inner;
+    if (r.has_key && !conf.editKey) {
+      const c = r.check;
+      let badge;
+      let note;
+      if (c && c.ok) {
+        badge = `<span class="badge ok">${ico('check', 13, 2.5)}Funziona</span>`;
+        note = `Provata ${esc(relWhen(c.checked_at))}: ${esc(c.model_name || c.model)} risponde.`;
+      } else if (c) {
+        badge = `<span class="badge err">${ico('alert', 13, 2.5)}Non funziona</span>`;
+        note = `Provata ${esc(relWhen(c.checked_at))}. ${esc(c.error || 'Errore sconosciuto.')}`;
+      }
+      if (c && c.model !== r.model) note += ' Con il modello scelto ora il Mac la riprova al prossimo giro.';
+      if (!c) {
+        badge = `<span class="badge wait">${ico('clock', 13, 2.5)}Da provare</span>`;
+        note = 'Il Mac la prova al prossimo giro, entro un\'ora. La prova è gratuita.';
+      }
+      inner = `<div class="keyrow"><code class="keyval">sk-ant-…${esc(r.key_end)}</code>${badge}<span class="sp"></span>
+          <button type="button" class="btn" data-act="edit-key">Sostituisci</button>
+          <button type="button" class="btn" data-act="remove-key">Rimuovi</button></div>
+        <p class="set-note${c && !c.ok ? ' err' : ''}">${note}</p>`;
+    } else {
+      inner = `<form class="keyform" id="key-form" autocomplete="off" novalidate>
+          <label for="key-input" class="sr">Chiave API di Anthropic</label>
+          <input type="password" id="key-input" placeholder="sk-ant-…" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button type="submit" class="btn primary">Salva la chiave</button>
+          ${r.has_key ? '<button type="button" class="btn" data-act="cancel-key">Annulla</button>' : ''}
+        </form>`;
+    }
+    return `<section class="card set" aria-labelledby="set-key"><h2 id="set-key">Chiave API di Anthropic</h2>
+      <p class="set-help">Serve per far rileggere le trascrizioni a Claude. Si crea nella Console di Anthropic, alla voce
+        <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">API Keys</a>.
+        Resta sul server: qui se ne vedono solo le ultime quattro cifre.</p>
+      ${inner}${flash('key')}</section>`;
+  }
+
+  function modelCard(r, cost) {
+    const opts = MODELS.map((m) => {
+      const c = cost && cost[m.id] > 0 ? `circa ${usd(cost[m.id])} al mese` : '';
+      return `<label class="opt"><input type="radio" name="model" value="${m.id}"${m.id === r.model ? ' checked' : ''}>
+        <span class="opt-body"><span class="opt-head"><b>${m.name}</b>${m.tag ? `<span class="tag">${m.tag}</span>` : ''}
+        ${c ? `<span class="opt-cost">${c}</span>` : ''}</span><span class="opt-note">${m.note}</span></span></label>`;
+    }).join('');
+    return `<section class="card set" aria-labelledby="set-model"><h2 id="set-model">Modello</h2>
+      <div class="opts" role="radiogroup" aria-labelledby="set-model">${opts}</div>
+      ${cost && Object.values(cost).some((v) => v > 0)
+    ? '<p class="set-note">Costi stimati sui vocali degli ultimi 30 giorni, con l\'invio in blocco a metà prezzo.</p>' : ''}
+      ${flash('model')}</section>`;
+  }
+
+  function effortCard(r) {
+    const btns = EFFORTS.map(([k, label]) => `<button type="button" data-effort="${k}" aria-pressed="${k === r.effort}">${label}</button>`).join('');
+    return `<section class="card set" aria-labelledby="set-effort"><h2 id="set-effort">Ragionamento (effort)</h2>
+      <p class="set-help">Quanto Claude ci pensa prima di rispondere. Più alto è più attento ai casi difficili, ma più lento e più caro.</p>
+      <div class="seg" role="group" aria-labelledby="set-effort">${btns}</div>
+      <p class="set-note">Consigliato: <b>medio</b>. Per trovare le parole capite male basta. «Alto» costa di più e qui aggiunge poco.</p>
+      ${flash('effort')}</section>`;
+  }
+
+  function autoCard(r) {
+    let note;
+    if (r.enabled) {
+      note = `Attiva${r.since ? ` dal ${esc(fmtDate(r.since))}` : ''}: ogni mattina, dopo l'aggiornamento, Claude rilegge i vocali del giorno prima.`;
+      if (!r.has_key) note += ' <b>Manca la chiave</b>: finché non c\'è, la revisione non parte.';
+    } else {
+      note = 'Spenta: i vocali nuovi restano come li ha scritti Whisper.';
+    }
+    return `<section class="card set" aria-labelledby="set-auto"><div class="switchrow"><div>
+        <h2 id="set-auto">Revisione automatica</h2>
+        <p class="set-help">Fa rivedere da sola, ogni giorno, le trascrizioni dei vocali nuovi.</p></div>
+        <button type="button" class="switch" role="switch" aria-checked="${r.enabled}" aria-labelledby="set-auto" data-act="toggle-auto"><span></span></button></div>
+      <p class="set-note${r.enabled && !r.has_key ? ' warn' : ''}">${note}</p>${flash('auto')}</section>`;
+  }
+
+  function reviewStatsCard(st, err) {
+    if (!st) return '';
+    const rows = [
+      ['Vocali rivisti', `${fmtNum(st.done)}${st.transcribed ? ` di ${fmtNum(st.transcribed)}` : ''}`],
+      ['Correzioni', fmtNum(st.fixes)],
+      ['Punti incerti', fmtNum(st.doubts)],
+      ['Spesa con l\'API finora', usd(st.cost_usd)],
+    ];
+    return `<section class="card set" aria-labelledby="set-stats"><h2 id="set-stats">Andamento</h2>
+      <div class="set-rows">${rows.map(([a, b]) => `<div class="stat-row"><span>${a}</span><b>${b}</b></div>`).join('')}</div>
+      ${st.queued ? `<p class="set-note">${plural(st.queued, 'vocale', 'vocali')} in revisione in questo momento.</p>` : ''}
+      ${err ? `<p class="set-note err">Ultima revisione non riuscita: ${esc(err)}</p>` : ''}
+      <p class="set-note">La spesa è una stima calcolata sui token: quella vera è nella Console di Anthropic, alla voce Billing.</p></section>`;
+  }
+
+  function renderSettings(focusSel) {
+    const d = conf.data;
+    const r = d.review;
+    content.innerHTML = `<section class="card dayhead" aria-labelledby="view-title"><div class="dh-title">
+        <h1 id="view-title">Impostazioni</h1><p>Revisione delle trascrizioni con Claude</p></div></section>`
+      + keyCard(r) + modelCard(r, d.stats && d.stats.month_cost) + effortCard(r) + autoCard(r)
+      + reviewStatsCard(d.stats, d.review_error);
+    const el = focusSel ? $(focusSel, content) : null;
+    if (el) el.focus();
+  }
+
+  async function showSettings() {
+    const seq = ++state.seq;
+    enterView('settings');
+    state.current = null;
+    if (!state.calYm) state.calYm = state.yms[state.yms.length - 1];   // aperta direttamente: ultimo mese
+    renderSide();
+    document.title = 'Impostazioni · Trascrittore';
+    busy(true);
+    let d;
+    try { d = await api('settings.php'); } catch (e) { if (seq === state.seq) showError(e.message); return; }
+    if (seq !== state.seq) return;
+    conf.data = d;
+    conf.editKey = !d.review.has_key;
+    conf.flash = null;
+    renderSettings();
+    busy(false);
+    window.scrollTo(0, 0);
+  }
+
+  async function saveSettings(data, where, okText, focusSel) {
+    try {
+      conf.data = await apiPost('settings.php', data);
+      conf.flash = { where, text: okText };
+      if (where === 'key') conf.editKey = !conf.data.review.has_key;
+    } catch (e) {
+      conf.flash = { where, text: e.message, err: true };
+    }
+    if (state.view !== 'settings') return;
+    renderSettings(conf.flash.err && where === 'key' && conf.editKey ? '#key-input' : focusSel);
+    announce(conf.flash.text);
+  }
+
+  content.addEventListener('submit', (ev) => {
+    if (state.view !== 'settings' || ev.target.id !== 'key-form') return;
+    ev.preventDefault();
+    const input = $('#key-input', content);
+    const key = input.value.trim();
+    if (!key) { input.focus(); return; }
+    input.value = '';
+    saveSettings({ api_key: key }, 'key', 'Chiave salvata.', '[data-act="edit-key"]');
+  });
+
+  content.addEventListener('change', (ev) => {
+    if (state.view !== 'settings' || ev.target.name !== 'model') return;
+    saveSettings({ model: ev.target.value }, 'model', 'Salvato.', `input[name="model"][value="${ev.target.value}"]`);
+  });
+
+  content.addEventListener('click', (ev) => {
+    if (state.view !== 'settings' || !conf.data) return;
+    const eff = ev.target.closest('[data-effort]');
+    if (eff) {
+      if (eff.dataset.effort !== conf.data.review.effort) {
+        saveSettings({ effort: eff.dataset.effort }, 'effort', 'Salvato.', `[data-effort="${eff.dataset.effort}"]`);
+      }
+      return;
+    }
+    const act = ev.target.closest('[data-act]');
+    if (!act) return;
+    if (act.dataset.act === 'edit-key' || act.dataset.act === 'cancel-key') {
+      conf.editKey = act.dataset.act === 'edit-key';
+      conf.flash = null;
+      renderSettings(conf.editKey ? '#key-input' : '[data-act="edit-key"]');
+    } else if (act.dataset.act === 'remove-key') {
+      if (window.confirm('Togliere la chiave? Finché non ne metti un\'altra, Claude non rivede niente.')) {
+        saveSettings({ remove_key: true }, 'key', 'Chiave tolta.', '#key-input');
+      }
+    } else if (act.dataset.act === 'toggle-auto') {
+      const on = !conf.data.review.enabled;
+      saveSettings({ enabled: on }, 'auto', on ? 'Revisione automatica attivata.' : 'Revisione automatica spenta.',
+        '[data-act="toggle-auto"]');
+    }
+  });
 
   // ── Vista: ricerca ────────────────────────────────────────────────────────
   // Indirizzo: #/s/<parole>?k=voice&w=0,2&from=2025-04-01&to=2025-06-30&o=asc
@@ -944,6 +1162,7 @@
     let m;
     if ((m = raw.match(/^d\/(\d{4}-\d{2}-\d{2})(?:\/m(\d+))?$/))) return showDay(m[1], m[2] ? Number(m[2]) : null);
     if ((m = raw.match(/^m\/(\d{4}-\d{2})$/))) return showMonth(m[1]);
+    if (raw === 'impostazioni') return showSettings();
     if (raw.startsWith('s/')) {
       const { q, f } = parseSearch(raw.slice(2));
       if (q) return showSearch(q, f);

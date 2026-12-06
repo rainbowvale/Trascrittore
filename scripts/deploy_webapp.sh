@@ -61,6 +61,9 @@ check_site() {  # check_site <url base>
   expect "$base/lib/auth.php" "403 404"
   expect "$base/var/archivio.sqlite" "403 404"
   expect "$base/var/subdomain_check.json" "403 404"
+  expect "$base/var/settings.json" "403 404"           # c'è la chiave API: mai leggibile dal web
+  expect "$base/var/review_check.json" "403 404"
+  expect "$base/lib/settings.php" "403 404"
   expect "$base/.htaccess" "403 404"
 }
 

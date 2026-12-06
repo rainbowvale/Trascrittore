@@ -10,8 +10,9 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
 - Nella web-app: calendario, lettura giorno per giorno, ricerca nei testi e nei vocali
   (con filtri per tipo, persone e periodo), export del giorno o del mese in TXT, Markdown
   o Word. Si usa anche dal telefono.
-- Facoltativo: Claude rilegge le trascrizioni e corregge le parole capite male da Whisper
-  (vedi [Revisione con Claude](#revisione-con-claude)).
+- Facoltativo: Claude rilegge le trascrizioni e corregge le parole capite male da Whisper.
+  Chiave API, modello ed effort si scelgono nella pagina Impostazioni della web-app (vedi
+  [Revisione con Claude](#revisione-con-claude)).
 - Ogni giorno una copia dell'archivio va sul server: se il Mac si rompe o si cambia, si
   riparte da lì (vedi [Backup e cambio di Mac](#backup-e-cambio-di-mac)).
 
@@ -143,6 +144,8 @@ Log: `data/logs/trascrittore.log` (worker) e `data/logs/launchd.log` (avvii auto
   `model` (`claude-opus-5-5`), `effort` (`medium`), `since` (primo giorno della revisione
   automatica), `context` (due righe sul gruppo e sui nomi per Claude; se vuoto usa
   `transcription.initial_prompt`), `api_key` (la scrive `./trascrittore review --key`).
+  Se nella pagina Impostazioni della web-app c'è qualcosa di salvato, chiave, modello,
+  effort, interruttore e `since` vengono da lì.
 
 ## Revisione con Claude
 
@@ -169,7 +172,27 @@ Non riscrive le frasi e non tocca lo stile, il dialetto o la punteggiatura.
 
 **Collegare Claude.** Serve un account sulla Console di Anthropic
 (<https://platform.claude.com>), separato dall'abbonamento a Claude, con del credito in
-Billing. Si collega in uno di questi due modi, dal proprio Terminale.
+Billing. Il modo più semplice è la pagina **Impostazioni** della web-app (l'ingranaggio in
+alto a destra):
+
+- **Chiave API di Anthropic.** Si crea su <https://platform.claude.com/settings/keys> e si
+  incolla nella pagina. Resta sul server, in `var/settings.json` (permessi 600, mai
+  raggiungibile dal web). La pagina ne mostra solo le ultime quattro cifre e rifiuta le
+  chiavi Admin.
+- **Modello.** Claude Opus 5.5 (consigliato), Sonnet 5.5, Haiku 5.5 o Fable 5.2. Accanto a
+  ognuno c'è il costo stimato al mese, calcolato sui vocali degli ultimi 30 giorni.
+- **Ragionamento (effort).** Basso, medio o alto. Per questo lavoro il consigliato è
+  **medio**: si tratta di riconoscere le parole capite male usando il contesto della
+  giornata, e medio basta. Alto costa di più e qui aggiunge poco.
+- **Revisione automatica.** L'interruttore. La prima volta che si accende vale da quel
+  giorno in poi: i giorni precedenti sono l'arretrato (vedi sotto).
+
+Il Mac legge queste impostazioni a ogni giro, cioè ogni ora. Quando cambiano la chiave o il
+modello prova l'accesso, gratis, e rimanda l'esito alla pagina: «Funziona» oppure «Non
+funziona» con il motivo. Per non aspettare il giro c'è `./trascrittore review --check`.
+Quello che è salvato nella pagina vale più di `config.local.json`.
+
+In alternativa ci si collega dal Terminale del Mac, in uno di questi due modi:
 
 - Accesso dal browser, senza chiavi da copiare:
 
@@ -209,15 +232,41 @@ Poi `./trascrittore review --check` verifica l'accesso senza spendere niente.
 | `./trascrittore review --estimate --all` | solo la stima, senza mandare niente (va con ogni scelta dei giorni) |
 | `./trascrittore review --model claude-sonnet-5-5 --month …` | usa un altro modello per questo invio |
 | `./trascrittore review --cancel` | ferma la revisione in corso |
+| `./trascrittore review --export --all` | scrive i giorni da rivedere in file per Claude Code (vedi sotto) |
+| `./trascrittore review --import` | applica le risposte scritte da Claude Code e aggiorna la web-app |
 
 Senza `--wait` i risultati li raccoglie il giro automatico successivo, oppure un nuovo
 `./trascrittore review`. Si rivedono solo i giorni chiusi, mai quello in corso. Se un
 vocale viene ritrascritto, la sua revisione si azzera e torna da fare.
 
-**Revisione automatica.** Con `"review": {"enabled": true}` in `config.local.json`, ogni
-giro manda in revisione i giorni chiusi non ancora rivisti: tutti, oppure solo quelli da
-`review.since` in poi. Se l'arretrato non è ancora stato rivisto, il primo giro lo manda
-tutto.
+**Revisione automatica.** Si accende dalla pagina Impostazioni, oppure con
+`"review": {"enabled": true}` in `config.local.json`. Ogni giro manda in revisione i giorni
+chiusi non ancora rivisti: tutti, oppure solo quelli da `review.since` in poi. Dalla pagina
+`since` è il giorno in cui la si accende la prima volta. Da `config.local.json`, senza
+`since`, il primo giro manda anche tutto l'arretrato.
+
+**L'arretrato con Claude Code, senza API.** I giorni già archiviati si possono far rivedere
+da Claude Code invece che dall'API. Non si paga l'API, ma si usano i limiti del proprio
+abbonamento a Claude.
+
+```bash
+./trascrittore review --export --all
+```
+
+Scrive in `data/claude-code/` un file di testo per giorno (`giorni/AAAA-MM-GG.txt`, lo
+stesso testo che andrebbe all'API) e `ISTRUZIONI.md`, con le stesse regole che riceve
+l'API. Claude Code scrive una risposta per giorno in `risposte/AAAA-MM-GG.json`. Conviene
+dividere i giorni in gruppi di circa due settimane, uno per agente, con effort medio.
+Poi:
+
+```bash
+./trascrittore review --import
+```
+
+Applica le risposte e aggiorna la web-app. Si può ripetere quando si vuole: salta le
+risposte già applicate e riapplica quelle ritoccate dopo. Lascia stare i vocali che nel
+frattempo sono stati ritrascritti o rivisti con l'API. Anche `data/claude-code/` resta sul
+Mac, fuori da git.
 
 ## Backup e cambio di Mac
 

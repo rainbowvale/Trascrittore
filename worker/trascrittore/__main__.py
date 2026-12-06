@@ -287,6 +287,39 @@ def do_backup(conn, cfg: dict) -> bool:
     return True
 
 
+def sync_web_settings(conn, cfg: dict, force: bool = False) -> dict | None:
+    """Prende dalla web-app (pagina Impostazioni) chiave, modello, effort e revisione automatica.
+    Se la chiave o il modello sono cambiati li prova, gratis, e rimanda l'esito alla pagina.
+    Torna l'esito della prova, se l'ha fatta."""
+    from . import review as R
+    from . import web_settings as W
+
+    if not W.apply(cfg, W.fetch(cfg)):
+        return None
+    rv = cfg["review"]
+    if conn is not None:
+        D.meta_set(conn, "web_review", json.dumps(
+            {"has_key": bool(rv.get("api_key")), "model": rv.get("model"), "effort": rv.get("effort"),
+             "enabled": bool(rv.get("enabled")), "since": rv.get("since") or ""}))
+        conn.commit()
+    if not rv.get("api_key"):
+        return None
+    fp = W.key_fp(rv["api_key"])
+    sig = f"{fp}:{rv['model']}"
+    if not force and conn is not None and D.meta_get(conn, "review_check_sig") == sig:
+        return None
+    result = {"key_fp": fp, "model": rv["model"], "checked_at": D.now_iso()}
+    try:
+        result.update(ok=True, model_name=R.check_access(cfg), error=None)
+    except R.ReviewError as exc:
+        result.update(ok=False, model_name=None, error=str(exc))
+    log.info("Chiave della web-app provata: %s", "funziona" if result["ok"] else result["error"])
+    if W.push_check(cfg, result) and result["ok"] and conn is not None:
+        D.meta_set(conn, "review_check_sig", sig)
+        conn.commit()
+    return result
+
+
 def do_review(conn, cfg: dict) -> bool:
     """Revisione con Claude: applica i risultati arrivati e, se è attiva, manda i giorni nuovi."""
     from . import review as R
@@ -389,6 +422,7 @@ def _run(args, cfg: dict) -> int:
                 do_publish(conn, cfg)
 
     if can_publish:
+        sync_web_settings(conn, cfg)
         do_review(conn, cfg)
 
     from . import backup as B
@@ -443,7 +477,10 @@ def cmd_status(args) -> int:
         print(f"  ⚠ backup non riuscito ({when('backup_error_at')}): {berr}")
     from . import review as R
     rc = R.counts(conn)
-    if rc["batches"] or R.configured(cfg):
+    web = json.loads(D.meta_get(conn, "web_review") or "null")     # impostazioni lette dalla web-app
+    if web:
+        cfg["review"].update({k: web[k] for k in ("model", "effort", "enabled", "since") if web.get(k) is not None})
+    if rc["batches"] or rc["done"] or R.configured(cfg):
         line = f"  revisione AI:   {rc['done']} di {rc['transcribed']} vocali rivisti"
         if rc["done"]:
             line += f" · {rc['fixes']} correzioni · {rc['doubts']} dubbi"
@@ -454,8 +491,11 @@ def cmd_status(args) -> int:
             print(f"                  in corso: {row['days']} giorni ({row['notes']} vocali) mandati il {sent}")
         if rc["failed"]:
             print(f"                  non riusciti: {rc['failed']} (si rimettono in coda con «./trascrittore retry»)")
+        rv = cfg["review"]
         print("                  revisione automatica dei giorni nuovi: "
-              + ("attiva" if R.configured(cfg) else "spenta (review.enabled)"))
+              + (f"attiva{' dal ' + rv['since'] if rv.get('since') else ''}, {rv['model']}, effort {rv['effort']}"
+                 if R.configured(cfg) else "spenta")
+              + (" (dalla pagina Impostazioni)" if web else " (review.enabled)"))
     rerr = D.meta_get(conn, "review_error")
     if rerr:
         print(f"  ⚠ revisione non riuscita ({when('review_error_at')}): {rerr}")
@@ -478,28 +518,48 @@ def cmd_review(args) -> int:
     cfg = C.load()
     if args.key:
         return _review_key(R)
+    conn = D.connect(C.DB_PATH) if C.DB_PATH.exists() else None
+    checked = None
+    if not (args.export_cc or args.import_cc):
+        checked = sync_web_settings(conn, cfg, force=args.check)    # chiave e modello della web-app
     if args.check:
-        try:
-            name = R.check_access(cfg)
-        except R.ReviewError as exc:
-            print(f"✖ {exc}")
+        if checked is None:
+            try:
+                checked = {"ok": True, "model_name": R.check_access(cfg)}
+            except R.ReviewError as exc:
+                checked = {"ok": False, "error": str(exc)}
+        if not checked["ok"]:
+            print(f"✖ {checked['error']}")
             return 1
-        print(f"✔ Claude risponde: l'accesso funziona (modello {name}).\n"
+        print(f"✔ Claude risponde: l'accesso funziona (modello {checked['model_name']}).\n"
               "  Il credito si verifica solo con la prima revisione vera.")
         return 0
     if args.month and (args.first or args.last):
         print("Indica un mese (--month) oppure un periodo (--from/--to), non tutti e due.")
         return 2
-    if not C.DB_PATH.exists():
+    if conn is None:
         print("Archivio non ancora creato: prima «./trascrittore login» e «./trascrittore run».")
         return 1
-    conn = D.connect(C.DB_PATH)
     try:
         if args.cancel:
             bid = R.cancel(conn, cfg)
             print("Nessuna revisione in corso." if bid is None else
                   "Revisione fermata: quello che Claude ha già fatto si applica al prossimo giro, "
                   "il resto torna da rivedere.")
+            return 0
+        cc_dir = Path(args.cc_dir).expanduser() if args.cc_dir else C.DATA_DIR / "claude-code"
+        if args.import_cc:
+            return _review_import(R, conn, cfg, cc_dir)
+        if args.export_cc:
+            first, last = _review_range(args)
+            if not (first or last or args.all):
+                print("Indica i giorni da esportare: --month AAAA-MM, --from/--to oppure --all.")
+                return 2
+            st = R.export_days(conn, cfg, R.pending_days(conn, cfg, first, last), cc_dir)
+            chars = f"{st['chars']:,}".replace(",", ".")
+            print(f"✔ Esportati {st['days']} giorni ({st['notes']} vocali, {chars} caratteri) in {cc_dir}.\n"
+                  "  Le istruzioni per Claude Code sono in ISTRUZIONI.md; le risposte vanno in risposte/.\n"
+                  "  Poi: ./trascrittore review --import")
             return 0
         if R.in_flight(conn) is not None:
             return _review_collect(R, conn, cfg, args.wait)
@@ -530,6 +590,37 @@ def cmd_review(args) -> int:
     except R.ReviewError as exc:
         print(f"✖ {exc}")
         return 1
+
+
+def _review_import(R, conn, cfg: dict, cc_dir: Path) -> int:
+    if not (cc_dir / "manifest.json").exists():
+        print(f"In {cc_dir} non c'è niente da importare: prima ./trascrittore review --export …")
+        return 1
+    with run_lock():
+        st = R.import_answers(conn, cc_dir)
+        if st["done"]:
+            print(f"✔ Applicate le risposte di {st['days']} giorni: {st['done']} vocali rivisti, "
+                  f"{st['changed']} con correzioni ({st['fixes']} correzioni, {st['doubts']} dubbi).")
+        else:
+            print("Nessuna risposta nuova da applicare.")
+        if st["updated"]:
+            print(f"  Risposte ritoccate dopo l'importazione: {st['updated']} giorni, "
+                  f"{st['redone']} vocali aggiornati.")
+        if st["same"]:
+            print(f"  Già importate prima e uguali: {st['same']} giorni.")
+        if st["skipped"] or st["unknown"]:
+            print(f"  Indicazioni non applicate: {st['skipped']} non corrispondono al testo, "
+                  f"{st['unknown']} riguardano messaggi che non erano da rivedere.")
+        if st["stale"]:
+            print(f"  {st['stale']} vocali saltati: già rivisti in altro modo o ritrascritti dopo l'esportazione.")
+        if st["invalid"]:
+            print(f"  Risposte non valide ({len(st['invalid'])}): " + ", ".join(st["invalid"][:20]))
+        if st["missing"]:
+            print(f"  Giorni ancora senza risposta: {len(st['missing'])}.")
+        if st["done"] or st["redone"]:
+            mark_dirty(conn)
+            do_publish(conn, cfg)
+    return 1 if st["invalid"] else 0
 
 
 def _review_summary(R, conn, cfg: dict, model: str | None) -> int:
@@ -796,6 +887,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cancel", action="store_true", help="ferma la revisione in corso")
     p.add_argument("--check", action="store_true", help="verifica gratis l'accesso a Claude")
     p.add_argument("--key", action="store_true", help="salva una chiave API di Anthropic in config.local.json")
+    p.add_argument("--export", dest="export_cc", action="store_true",
+                   help="scrive i giorni da rivedere in file di testo per Claude Code (senza API)")
+    p.add_argument("--import", dest="import_cc", action="store_true",
+                   help="applica le risposte scritte da Claude Code e aggiorna la web-app")
+    p.add_argument("--dir", dest="cc_dir", help="cartella per --export/--import (predefinita data/claude-code)")
     p.set_defaults(fn=cmd_review)
     p = sub.add_parser("run", help="ciclo completo")
     p.add_argument("--if-due", action="store_true", help="aggiorna da Telegram solo se è il momento")

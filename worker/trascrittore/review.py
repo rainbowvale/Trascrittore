@@ -12,13 +12,16 @@ raccoglie. Si rivedono solo i giorni già finiti; all'API va solo testo, mai l'a
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 import re
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import db as D
@@ -36,6 +39,7 @@ PRICES = {
     "claude-opus-5-5": (4.00, 20.00, 0.20),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
+    "claude-fable-5-2": (8.00, 40.00, 0.20),
 }
 BATCH_DISCOUNT = 0.5
 DEFAULT_TOKENS_PER_CHAR = 1 / 2.8     # finché non c'è un lotto già fatto da cui misurarlo
@@ -331,14 +335,47 @@ def estimate(conn, cfg: dict, days: list[str], model: str | None = None) -> dict
     model = model or cfg["review"]["model"]
     chars = sum(r["chars"] for r in reqs)
     notes = sum(len(r["targets"]) for r in reqs)
-    h = conn.execute("SELECT SUM(chars), SUM(input_tokens), SUM(notes), SUM(output_tokens) FROM review_batches "
-                     "WHERE ended_at IS NOT NULL AND model = ? AND input_tokens > 0", (model,)).fetchone()
-    measured = bool(h and h[1] and h[0] and h[2])
-    tpc = h[1] / h[0] if measured else DEFAULT_TOKENS_PER_CHAR
-    opn = h[3] / h[2] if measured else DEFAULT_OUTPUT_PER_NOTE
+    tpc, opn, measured = _ratios(conn, model)
     t_in, t_out = int(chars * tpc), int(notes * opn)
     return {"days": len(reqs), "notes": notes, "input_tokens": t_in, "output_tokens": t_out, "model": model,
             "cost": cost_usd(model, {"in": t_in, "out": t_out}), "measured": measured}
+
+
+def _ratios(conn, model: str) -> tuple[float, float, bool]:
+    """Token per carattere in entrata e token di risposta per vocale: misurati sui lotti già fatti
+    con quel modello, altrimenti valori di massima."""
+    h = conn.execute("SELECT SUM(chars), SUM(input_tokens), SUM(notes), SUM(output_tokens) FROM review_batches "
+                     "WHERE ended_at IS NOT NULL AND model = ? AND input_tokens > 0", (model,)).fetchone()
+    if h and h[0] and h[1] and h[2]:
+        return h[1] / h[0], h[3] / h[2], True
+    return DEFAULT_TOKENS_PER_CHAR, DEFAULT_OUTPUT_PER_NOTE, False
+
+
+def month_costs(conn, cfg: dict) -> dict:
+    """Quanto costerebbe al mese la revisione automatica con ciascun modello: stima sui vocali
+    degli ultimi 30 giorni chiusi, rivisti o no (per la pagina Impostazioni)."""
+    try:
+        chat_id = _chat_id(conn)
+    except ReviewError:
+        return {}
+    today = _today(cfg)
+    first = (date.fromisoformat(today) - timedelta(days=30)).isoformat()
+    names = _names(conn, cfg)
+    system = system_prompt(cfg)
+    chars = notes = 0
+    days = [r[0] for r in conn.execute("SELECT DISTINCT day FROM messages WHERE chat_id = ? AND day >= ? AND day < ? "
+                                       "AND transcript_status = 'done'", (chat_id, first, today))]
+    for day in days:
+        ids = {r[0] for r in conn.execute("SELECT id FROM messages WHERE chat_id = ? AND day = ? "
+                                          "AND transcript_status = 'done'", (chat_id, day))}
+        prompt, nmap = day_prompt(conn, chat_id, day, ids, names)
+        chars += len(system) + len(prompt)
+        notes += len(nmap)
+    out = {}
+    for model in PRICES:
+        tpc, opn, _ = _ratios(conn, model)
+        out[model] = round(cost_usd(model, {"in": int(chars * tpc), "out": int(notes * opn)}) or 0, 2)
+    return out
 
 
 # ── Invio e raccolta ────────────────────────────────────────────────────────
@@ -452,7 +489,8 @@ def apply_results(conn, batch_id: str, results) -> dict:
             return {"ended": True, "already": True}
         chat_id = _chat_id(conn)
         targets = json.loads(row["targets"])
-        tot = {"done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0, "failed": 0, "retry": 0}
+        tot = {"done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0, "stale": 0, "redone": 0,
+               "failed": 0, "retry": 0}
         usage = {"in": 0, "out": 0, "cache_w": 0, "cache_r": 0}
         seen = set()
         for res in results:
@@ -503,18 +541,28 @@ def apply_results(conn, batch_id: str, results) -> dict:
     return {"ended": True, "id": batch_id, "model": row["model"], "cost": cost, "usage": usage, **tot}
 
 
-def apply_day(conn, chat_id: int, nmap: dict, data: dict, model: str) -> dict:
+def apply_day(conn, chat_id: int, nmap: dict, data: dict, model: str, *,
+              expect: str | None = "queued", sha: dict | None = None, redo: str | None = None) -> dict:
+    """Applica la risposta di un giorno ai vocali di «nmap» che sono ancora nello stato «expect»
+    ('queued' per l'API, None per Claude Code) e, se c'è «sha», ancora con la stessa trascrizione.
+    Con «redo» la riapplica anche ai vocali già rivisti da quel modello: la risposta è cambiata
+    (le correzioni partono sempre dalla trascrizione di Whisper, che resta com'era)."""
     fixes, doubts = defaultdict(list), defaultdict(list)
     for c in data.get("correzioni") or []:
         fixes[str(c.get("n"))].append(c)
     for d in data.get("dubbi") or []:
         doubts[str(d.get("n"))].append(d)
-    st = {"done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0}
+    st = {"done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0, "stale": 0, "redone": 0}
     now = D.now_iso()
     for num, mid in nmap.items():
-        r = conn.execute("SELECT transcript, review_status FROM messages WHERE chat_id = ? AND id = ?",
+        r = conn.execute("SELECT transcript, review_status, review_model FROM messages WHERE chat_id = ? AND id = ?",
                          (chat_id, mid)).fetchone()
-        if r is None or r["review_status"] != "queued":     # ritrascritto nel frattempo: si rivede di nuovo
+        again = r is not None and redo is not None and r["review_status"] == "done" and r["review_model"] == redo
+        if r is None or (r["review_status"] != expect and not again):   # ritrascritto o già rivisto nel frattempo
+            st["stale"] += 1
+            continue
+        if sha is not None and sha.get(str(mid)) != _sha(r["transcript"]):
+            st["stale"] += 1
             continue
         e = apply_edits(r["transcript"] or "", fixes.get(num, []), doubts.get(num, []))
         conn.execute("UPDATE messages SET review_status = 'done', review_text = ?, review_marks = ?, "
@@ -522,11 +570,149 @@ def apply_day(conn, chat_id: int, nmap: dict, data: dict, model: str) -> dict:
                      "WHERE chat_id = ? AND id = ?",
                      (e.text if e.fixes else None, json.dumps(e.marks, ensure_ascii=False) if e.marks else None,
                       e.fixes, e.doubts, model, now, chat_id, mid))
+        if again:
+            st["redone"] += 1
+            continue
         st["done"] += 1
         st["changed"] += 1 if e.fixes else 0
         st["fixes"] += e.fixes
         st["doubts"] += e.doubts
         st["skipped"] += e.skipped
+    return st
+
+
+# ── Revisione con Claude Code (senza API) ───────────────────────────────────
+# Per l'arretrato si può usare Claude Code al posto dell'API: i giorni da rivedere si scrivono
+# in file di testo (gli stessi che andrebbero all'API), Claude Code scrive una risposta per
+# giorno nello stesso formato, e qui si applicano come quelle dell'API.
+
+CC_MODEL = "claude-code"
+CC_GUIDE = """\
+# Revisione delle trascrizioni con Claude Code
+
+In «giorni/» c'è un file per ogni giornata della chat da rivedere. Per ogni giornata assegnata:
+
+1. leggi «giorni/AAAA-MM-GG.txt» per intero;
+2. segui le istruzioni qui sotto, le stesse che riceve Claude tramite l'API;
+3. scrivi la risposta in «risposte/AAAA-MM-GG.json» (stessa data del file letto): un solo
+   oggetto JSON, senza altro testo, nella forma
+   {"correzioni": [{"n": 3, "originale": "…", "corretto": "…", "motivo": "…"}],
+    "dubbi": [{"n": 5, "testo": "…", "nota": "…"}]}
+   e se non trovi niente: {"correzioni": [], "dubbi": []}
+
+«n» è il numero tra parentesi quadre di un vocale segnato «DA RIVEDERE»: gli altri messaggi
+servono solo come contesto. «originale» e «testo» vanno copiati carattere per carattere dal
+vocale, altrimenti la correzione non si può applicare. Non modificare nessun altro file.
+
+## Istruzioni
+
+{system}
+"""
+
+
+def _sha(text: str | None) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:16]
+
+
+def export_days(conn, cfg: dict, days: list[str], out_dir) -> dict:
+    """Scrive in «out_dir» i giorni da rivedere con Claude Code, le istruzioni e la mappa dei vocali."""
+    out_dir = Path(out_dir)
+    for sub in ("giorni", "risposte"):
+        (out_dir / sub).mkdir(parents=True, exist_ok=True)
+    os.chmod(out_dir, 0o700)                       # dentro ci sono i testi della chat
+    man_path = out_dir / "manifest.json"
+    manifest = json.loads(man_path.read_text()) if man_path.exists() else {"days": {}}
+    chat_id = _chat_id(conn)
+    names = _names(conn, cfg)
+    st = {"days": 0, "notes": 0, "chars": 0}
+    for day in days:
+        rows = conn.execute("SELECT id, transcript FROM messages WHERE chat_id = ? AND day = ? "
+                            "AND transcript_status = 'done' AND review_status IS NULL", (chat_id, day)).fetchall()
+        if not rows:
+            continue
+        prompt, nmap = day_prompt(conn, chat_id, day, {r["id"] for r in rows}, names)
+        if not nmap:
+            continue
+        tx = {r["id"]: _sha(r["transcript"]) for r in rows}
+        (out_dir / "giorni" / f"{day}.txt").write_text(prompt + "\n", encoding="utf-8")
+        manifest["days"][day] = {"nmap": nmap, "sha": {str(m): tx[m] for m in nmap.values()},
+                                 "notes": len(nmap), "chars": len(prompt)}
+        st["days"] += 1
+        st["notes"] += len(nmap)
+        st["chars"] += len(prompt)
+    manifest["updated_at"] = D.now_iso()
+    (out_dir / "ISTRUZIONI.md").write_text(CC_GUIDE.replace("{system}", system_prompt(cfg).strip()) + "\n",
+                                           encoding="utf-8")
+    man_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    return st
+
+
+def parse_answer(text: str) -> dict | None:
+    """La risposta di un giorno scritta da Claude Code; None se non è nel formato giusto."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("correzioni"), list) \
+            or not isinstance(data.get("dubbi"), list):
+        return None
+
+    def ok(x, keys) -> bool:
+        return isinstance(x, dict) and isinstance(x.get("n"), int) and not isinstance(x.get("n"), bool) \
+            and all(isinstance(x.get(k), str) for k in keys)
+
+    if not all(ok(c, ("originale", "corretto", "motivo")) for c in data["correzioni"]) \
+            or not all(ok(d, ("testo", "nota")) for d in data["dubbi"]):
+        return None
+    return {"correzioni": data["correzioni"], "dubbi": data["dubbi"]}
+
+
+def import_answers(conn, out_dir) -> dict:
+    """Applica le risposte di Claude Code presenti in «out_dir/risposte» (si può ripetere).
+
+    In «importati.json» resta l'impronta di ogni risposta applicata: una risposta uguale si
+    salta, una cambiata dopo l'importazione (Claude Code può ritoccare un giorno già scritto)
+    si riapplica ai vocali che aveva rivisto."""
+    out_dir = Path(out_dir)
+    manifest = json.loads((out_dir / "manifest.json").read_text())
+    seen_path = out_dir / "importati.json"
+    seen = json.loads(seen_path.read_text()) if seen_path.exists() else {}
+    chat_id = _chat_id(conn)
+    st = {"days": 0, "done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0, "stale": 0,
+          "unknown": 0, "updated": 0, "redone": 0, "same": 0, "missing": [], "invalid": []}
+    try:
+        for day, info in sorted(manifest["days"].items()):
+            f = out_dir / "risposte" / f"{day}.json"
+            if not f.exists():
+                st["missing"].append(day)
+                continue
+            raw = f.read_text(encoding="utf-8")
+            if seen.get(day) == _sha(raw):
+                st["same"] += 1
+                continue
+            data = parse_answer(raw)
+            if data is None:
+                st["invalid"].append(day)
+                continue
+            nums = set(info["nmap"])
+            st["unknown"] += sum(1 for x in data["correzioni"] + data["dubbi"] if str(x["n"]) not in nums)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                r = apply_day(conn, chat_id, info["nmap"], data, CC_MODEL, expect=None, sha=info["sha"],
+                              redo=CC_MODEL)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            seen[day] = _sha(raw)
+            st["days"] += 1 if r["done"] else 0
+            st["updated"] += 1 if r["redone"] else 0
+            for k in ("done", "changed", "fixes", "doubts", "skipped", "stale", "redone"):
+                st[k] += r[k]
+    finally:
+        tmp = seen_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(seen, indent=1, sort_keys=True))
+        tmp.replace(seen_path)
     return st
 
 

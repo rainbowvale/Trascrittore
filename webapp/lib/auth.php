@@ -50,7 +50,7 @@ function auth_check(): void {
     exit;
 }
 
-/** Per gli endpoint JSON: solo 401, mai redirect HTML. L'app è di sola lettura (solo GET). */
+/** Per gli endpoint JSON: solo 401, mai redirect HTML. L'unica scrittura è api/settings.php (POST). */
 function auth_check_api(): void {
     if (cdm_auth_ok()) return;
     http_response_code(401);

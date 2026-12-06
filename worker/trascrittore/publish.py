@@ -141,7 +141,9 @@ def build(conn: sqlite3.Connection, cfg: dict, out: Path = C.PUBLISH_PATH) -> di
             "worker_version": __version__,
             "model": cfg["transcription"].get("model"),
             "totals": json.dumps(totals, ensure_ascii=False),
-            "review": json.dumps({k: rc[k] for k in ("done", "changed", "fixes", "doubts", "queued")}),
+            "review": json.dumps({**{k: rc[k] for k in ("transcribed", "done", "changed", "fixes", "doubts", "queued")},
+                                  "cost_usd": round(rc["cost_usd"] or 0, 4),
+                                  "month_cost": R.month_costs(conn, cfg)}),
             "review_error": D.meta_get(conn, "review_error"),
         }
         ex.executemany("INSERT INTO meta(k, v) VALUES (?, ?)", list(meta.items()))

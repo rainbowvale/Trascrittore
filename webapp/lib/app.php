@@ -49,6 +49,26 @@ function tr_api_start(): void {
     });
 }
 
+/**
+ * Le richieste che cambiano qualcosa arrivano solo dalla web-app stessa: JSON (un altro sito non
+ * può mandarlo senza un permesso CORS che qui non c'è) e, se il browser li indica, stessa origine.
+ */
+function tr_require_same_origin(): void {
+    $type = strtolower((string) ($_SERVER['CONTENT_TYPE'] ?? ''));
+    $site = strtolower((string) ($_SERVER['HTTP_SEC_FETCH_SITE'] ?? ''));
+    $origin = (string) ($_SERVER['HTTP_ORIGIN'] ?? '');
+    $host = strtolower((string) ($_SERVER['HTTP_HOST'] ?? ''));
+    $from = '';
+    if ($origin !== '') {
+        $port = parse_url($origin, PHP_URL_PORT);
+        $from = strtolower((string) parse_url($origin, PHP_URL_HOST)) . ($port ? ':' . $port : '');
+    }
+    if (!str_starts_with($type, 'application/json') || ($site !== '' && $site !== 'same-origin')
+        || ($origin !== '' && $from !== $host)) {
+        tr_json(['error' => 'Richiesta non consentita'], 403);
+    }
+}
+
 function tr_meta(PDO $db): array {
     $m = [];
     foreach ($db->query('SELECT k, v FROM meta') as $r) $m[$r['k']] = $r['v'];

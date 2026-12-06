@@ -378,6 +378,65 @@ def test_review_flow():
                  .fetchone()) == (None, None, None)
 
 
+def test_review_claude_code():
+    """Arretrato rivisto con Claude Code: esportazione, risposte scritte a mano, importazione."""
+    from trascrittore import review as R
+
+    cfg = C.load()
+    cfg["review"]["context"] = "Amici: Anna, Bruno e Carla."
+    conn = D.connect(Path(_tmp) / "claude-code.sqlite")
+    utc = timezone.utc
+    for mid, when, uid, name, tr in (
+            (41, datetime(2025, 6, 1, 9, 0, tzinfo=utc), 111, "Anna", None),
+            (42, datetime(2025, 6, 1, 9, 5, tzinfo=utc), 222, "Bruno", "Ci vediamo a Sisi alle sette."),
+            (43, datetime(2025, 6, 2, 9, 0, tzinfo=utc), 333, "Carla", "Che giornata, il treno era in ritardo."),
+            (44, datetime(2025, 6, 3, 9, 0, tzinfo=utc), 111, "Anna", "Questo verrà ritrascritto.")):
+        kw = {"message": "Stasera usciamo?"} if tr is None else \
+            {"media": doc("audio/ogg", [types.DocumentAttributeAudio(duration=20, voice=True)])}
+        rec = T.message_record(msg(mid, date=when, uid=uid, **kw), CHAT, TZ, {"voice", "video_note"})
+        rec["sender_name"] = name
+        D.upsert_message(conn, rec)
+        if tr:
+            conn.execute("UPDATE messages SET media_status = 'downloaded', transcript_status = 'done', "
+                         "transcript = ? WHERE chat_id = ? AND id = ?", (tr, CHAT, mid))
+    D.meta_set(conn, "chat_id", str(CHAT))
+    conn.commit()
+
+    out = Path(_tmp) / "cc"
+    st = R.export_days(conn, cfg, R.pending_days(conn, cfg), out)
+    assert (st["days"], st["notes"]) == (3, 3)
+    assert (out / "giorni" / "2025-06-01.txt").read_text().startswith("Giornata: domenica 1 giugno 2025.")
+    guide = (out / "ISTRUZIONI.md").read_text()
+    assert "Anna, Bruno e Carla" in guide and "{system}" not in guide and "DA RIVEDERE" in guide
+    man = json.loads((out / "manifest.json").read_text())
+    assert man["days"]["2025-06-01"]["nmap"] == {"2": 42}
+
+    ans = out / "risposte"
+    (ans / "2025-06-01.json").write_text(json.dumps({"correzioni": [
+        {"n": 2, "originale": "Sisi", "corretto": "Assisi", "motivo": "Nome di città storpiato"},
+        {"n": 1, "originale": "usciamo", "corretto": "x", "motivo": "non è un vocale"}], "dubbi": []}))
+    (ans / "2025-06-02.json").write_text('{"correzioni": [{"n": "1"}], "dubbi": []}')        # non valida
+    (ans / "2025-06-03.json").write_text('{"correzioni": [], "dubbi": []}')
+    conn.execute("UPDATE messages SET transcript = 'Testo nuovo.' WHERE id = 44")             # ritrascritto
+    conn.commit()
+
+    r = R.import_answers(conn, out)
+    assert (r["done"], r["fixes"], r["unknown"], r["stale"]) == (1, 1, 1, 1)
+    assert r["invalid"] == ["2025-06-02"] and r["missing"] == []
+    row = conn.execute("SELECT review_status, review_text, review_model FROM messages WHERE id = 42").fetchone()
+    assert tuple(row) == ("done", "Ci vediamo a Assisi alle sette.", "claude-code")
+    assert conn.execute("SELECT review_status FROM messages WHERE id = 43").fetchone()[0] is None
+    again = R.import_answers(conn, out)                              # ripetere non cambia niente
+    assert (again["done"], again["same"], again["invalid"]) == (0, 2, ["2025-06-02"])
+    (ans / "2025-06-01.json").write_text(json.dumps({"correzioni": [         # risposta ritoccata dopo
+        {"n": 2, "originale": "alle sette", "corretto": "alle otto", "motivo": "prova"}], "dubbi": []}))
+    r = R.import_answers(conn, out)
+    assert (r["done"], r["updated"], r["redone"]) == (0, 1, 1)
+    row = conn.execute("SELECT review_text, review_fixes FROM messages WHERE id = 42").fetchone()
+    assert tuple(row) == ("Ci vediamo a Sisi alle otto.", 1)         # rifatta dal testo di Whisper
+    assert R.parse_answer('{"correzioni": [], "dubbi": [{"n": true, "testo": "a", "nota": "b"}]}') is None
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
