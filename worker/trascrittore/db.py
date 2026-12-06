@@ -83,11 +83,13 @@ REVIEW_COLUMNS = (
     ("review_model", "TEXT"),
     ("review_error", "TEXT"),
     ("reviewed_at", "TEXT"),
+    ("review_mode", "TEXT"),          # NULL = solo parole corrette (fino a v0.5) | testo = testo scorrevole
 )
 
 # Una trascrizione nuova annulla la revisione di quella vecchia.
 REVIEW_RESET = ("review_status = NULL, review_text = NULL, review_marks = NULL, review_fixes = NULL, "
-                "review_doubts = NULL, review_model = NULL, review_error = NULL, reviewed_at = NULL")
+                "review_doubts = NULL, review_model = NULL, review_error = NULL, reviewed_at = NULL, "
+                "review_mode = NULL")
 
 UPSERT = """
 INSERT INTO messages (chat_id, id, date_utc, ts, day, time, sender_id, sender_name, kind, text,

@@ -254,6 +254,46 @@ def test_review_apply_edits():
     assert nothing.text == "ciao a tutti" and nothing.marks is None
 
 
+def test_review_rewrite():
+    """Testo scorrevole (da v0.6): si segnano solo le parole cambiate rispetto a Whisper."""
+    from trascrittore import review as R
+
+    def joined(e):
+        return "".join(m if isinstance(m, str) else m["t"] for m in e.marks)
+
+    e = R.apply_rewrite("ciao a tutti oggi siamo andati al lago era bellissimo",
+                        "Ciao a tutti, oggi siamo andati al lago. Era bellissimo!", [])
+    assert e.text == "Ciao a tutti, oggi siamo andati al lago. Era bellissimo!"
+    assert e.marks == [e.text] and (e.fixes, e.doubts) == (0, 0)          # solo punteggiatura e maiuscole
+    same = R.apply_rewrite("Va bene, a dopo.", "Va bene, a dopo.", [])
+    assert same.marks is None and same.text == "Va bene, a dopo."
+    e = R.apply_rewrite("allora ehm ha prenotato il tavolo se quel locale c'è una cosa bella è la vista",
+                        "Allora, ho prenotato il tavolo. Se in quel locale c'è una cosa bella, è la vista.", [])
+    assert joined(e) == e.text and e.fixes == 2
+    assert {"t": "ho", "o": "ha"} in e.marks                               # «ehm» tolto senza segnarlo
+    assert {"t": "Se in", "o": "se"} in e.marks                            # parola aggiunta: con quella prima
+    e = R.apply_rewrite("il il treno mi par parlava di di Carla", "Il treno mi parlava di Carla.", [])
+    assert e.marks == ["Il treno mi parlava di Carla."]                    # ripetizioni e balbettii
+    e = R.apply_rewrite("sono passata la da Bruno", "Sono passata da Bruno.", [])
+    assert {"t": "passata", "o": "passata la"} in e.marks                  # parola tolta: con quella prima
+    e = R.apply_rewrite("Anna ha preso il fragolino zaffo per tutti", "Anna ha preso il fragolino zaffo per tutti.",
+                        [{"n": 1, "testo": "fragolino zaffo", "nota": "non si capisce"},
+                         {"n": 1, "testo": "non compare", "nota": "x"}])
+    assert {"t": "fragolino zaffo", "d": "non si capisce"} in e.marks and (e.doubts, e.skipped) == (1, 1)
+    e = R.apply_rewrite("con un colpo sfrasco tutti", "Con un colpo sfracello tutti.",
+                        [{"n": 1, "testo": "sfracello", "nota": "forse"}])
+    assert e.marks[1] == {"t": "sfracello", "d": "forse (Whisper aveva scritto «sfrasco»)"} and e.fixes == 0
+    e = R.apply_rewrite("primo argomento poi passiamo al secondo", "Primo argomento.\n\n\nPoi passiamo al secondo.", [])
+    assert e.text == "Primo argomento.\n\nPoi passiamo al secondo."
+    # riscritto, riassunto o allungato: non ci si fida
+    assert R.apply_rewrite("oggi pomeriggio sono passato dal negozio a prendere il pane e poi sono tornato a casa",
+                           "Nel pomeriggio ho fatto una commissione e sono rientrato.", []) is None
+    assert R.apply_rewrite("va bene ci vediamo dopo",
+                           "Va bene, ci vediamo dopo. Portate le carte, il dolce e le bibite per stasera.", []) is None
+    assert R.apply_rewrite("ci vediamo domani", "", []) is None
+    assert R.apply_rewrite("ehm", "", []).marks is None
+
+
 def test_review_flow():
     from types import SimpleNamespace as NS
 
@@ -377,6 +417,24 @@ def test_review_flow():
     assert tuple(conn.execute("SELECT review_status, review_text, review_marks FROM messages WHERE id = 32")
                  .fetchone()) == (None, None, None)
 
+    # risposta con il testo rivisto (da v0.6): uno sistemato, uno troppo diverso e quindi scartato
+    conn.commit()
+    assert R.pending_days(conn, cfg) == ["2025-05-01", "2025-05-03"]
+    fake.messages.batches.create = lambda requests: NS(id="msgbatch_prova2")
+    R.submit(conn, cfg, R.pending_days(conn, cfg), client=fake)
+    fake.messages.batches.found = [
+        NS(custom_id="giorno-2025-05-01", result=answer({"vocali": [{"n": 2, "testo": "Nuovo testo."}], "dubbi": []})),
+        NS(custom_id="giorno-2025-05-03", result=answer({"vocali": [
+            {"n": 1, "testo": "Stasera pizza? Portate le bibite, il dolce e anche le carte da gioco."}], "dubbi": []})),
+    ]
+    res = R.collect(conn, cfg, client=fake)
+    assert (res["done"], res["changed"], res["rejected"], res["failed"]) == (1, 1, 1, 1)
+    row = conn.execute("SELECT * FROM messages WHERE id = 32").fetchone()
+    assert (row["review_text"], row["review_mode"], json.loads(row["review_marks"])) == \
+        ("Nuovo testo.", "testo", ["Nuovo testo."])
+    row = conn.execute("SELECT * FROM messages WHERE id = 35").fetchone()
+    assert (row["review_status"], row["review_error"]) == ("failed", R.REJECTED)
+
 
 def test_review_claude_code():
     """Arretrato rivisto con Claude Code: esportazione, risposte scritte a mano, importazione."""
@@ -435,6 +493,39 @@ def test_review_claude_code():
     row = conn.execute("SELECT review_text, review_fixes FROM messages WHERE id = 42").fetchone()
     assert tuple(row) == ("Ci vediamo a Sisi alle otto.", 1)         # rifatta dal testo di Whisper
     assert R.parse_answer('{"correzioni": [], "dubbi": [{"n": true, "testo": "a", "nota": "b"}]}') is None
+    assert R.parse_answer('{"vocali": [{"n": 1}], "dubbi": []}') is None
+    assert R.parse_answer('{"vocali": [{"n": 1, "testo": "Ciao."}], "dubbi": []}') == \
+        {"vocali": [{"n": 1, "testo": "Ciao."}], "dubbi": []}
+
+    # le revisioni con le regole di prima si rifanno con quelle del testo scorrevole
+    assert R.pending_days(conn, cfg) == ["2025-06-02", "2025-06-03"]
+    assert R.pending_days(conn, cfg, redo=True) == ["2025-06-01", "2025-06-02", "2025-06-03"]
+    assert R.counts(conn)["old"] == 1
+    out2 = Path(_tmp) / "cc-redo"
+    st = R.export_days(conn, cfg, R.pending_days(conn, cfg, redo=True), out2, redo=True)
+    assert (st["days"], st["notes"]) == (3, 3)
+    day1 = (out2 / "giorni" / "2025-06-01.txt").read_text()
+    assert "Ci vediamo a Sisi alle sette." in day1 and "alle otto" not in day1     # si parte da Whisper
+    assert '"vocali"' in (out2 / "ISTRUZIONI.md").read_text()
+    (out2 / "risposte" / "2025-06-01.json").write_text(json.dumps({"vocali": [
+        {"n": 2, "testo": "Ci vediamo ad Assisi alle sette."}], "dubbi": []}))
+    (out2 / "risposte" / "2025-06-02.json").write_text(json.dumps({"vocali": [
+        {"n": 1, "testo": "Un'altra storia, completamente diversa da quella che era stata raccontata."}], "dubbi": []}))
+    r = R.import_answers(conn, out2)
+    assert (r["done"], r["redone"], r["fixes"], r["rejected"]) == (1, 0, 1, 1)
+    row = conn.execute("SELECT * FROM messages WHERE id = 42").fetchone()
+    assert (row["review_text"], row["review_mode"], row["review_model"]) == \
+        ("Ci vediamo ad Assisi alle sette.", "testo", "claude-code")
+    assert {"t": "ad Assisi", "o": "a Sisi"} in json.loads(row["review_marks"])
+    row = conn.execute("SELECT review_status, review_error FROM messages WHERE id = 43").fetchone()
+    assert tuple(row) == ("failed", R.REJECTED)
+    assert R.counts(conn)["old"] == 0 and R.pending_days(conn, cfg, redo=True) == ["2025-06-03"]
+    (out2 / "risposte" / "2025-06-01.json").write_text(json.dumps({"vocali": [     # ritoccata, ma troppo diversa
+        {"n": 2, "testo": "Domani niente, resto a casa a dormire tutto il giorno."}], "dubbi": []}))
+    r = R.import_answers(conn, out2)
+    assert (r["rejected"], r["redone"]) == (1, 0)
+    assert conn.execute("SELECT review_text FROM messages WHERE id = 42").fetchone()[0] == \
+        "Ci vediamo ad Assisi alle sette."                                       # resta quella di prima
 
 
 if __name__ == "__main__":

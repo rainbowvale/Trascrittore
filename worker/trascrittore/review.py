@@ -1,10 +1,11 @@
 """Revisione delle trascrizioni con Claude (API di Anthropic).
 
-Whisper a volte capisce male nomi, luoghi e parole. Claude rilegge ogni giornata della chat
-(messaggi scritti e vocali, con le informazioni sul gruppo) e indica soltanto le parole da
-correggere e i pezzi che non si capiscono: non riscrive le frasi. La trascrizione di Whisper
-resta com'è; il testo corretto si salva a parte insieme all'elenco delle modifiche, così la
-web-app evidenzia le correzioni e può mostrare l'originale.
+Whisper spesso non mette la punteggiatura e a volte capisce male nomi, luoghi e parole.
+Claude rilegge ogni giornata della chat (messaggi scritti e vocali, con le informazioni sul
+gruppo) e restituisce il testo di ogni vocale in un italiano scorrevole: diviso in frasi, con
+la punteggiatura e senza gli errori del riconoscimento, ma con le parole di chi parla, più i
+pezzi che non si capiscono. La trascrizione di Whisper resta com'è; il testo rivisto si salva a
+parte, con le parole cambiate segnate, così la web-app le evidenzia e può mostrare l'originale.
 
 Le richieste vanno all'API delle elaborazioni in blocco (Message Batches): costa la metà e i
 risultati arrivano di solito in pochi minuti (al massimo in 24 ore). Il giro successivo li
@@ -18,6 +19,7 @@ import logging
 import os
 import re
 import time
+import difflib
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -29,7 +31,7 @@ from . import db as D
 log = logging.getLogger("trascrittore.review")
 
 ID_PREFIX = "giorno-"           # custom_id di ogni richiesta: giorno-AAAA-MM-GG
-MAX_TOKENS = 32000              # comprende il ragionamento di Claude; nel lotto non ci sono timeout
+MAX_TOKENS = 64000              # testo rivisto e ragionamento; nel lotto non ci sono timeout
 PREV_LINES = 12                 # ultimi messaggi prima della giornata, come contesto
 PREV_CHARS = 500                # di quelle righe se ne manda al massimo tanto ciascuna
 
@@ -43,54 +45,62 @@ PRICES = {
 }
 BATCH_DISCOUNT = 0.5
 DEFAULT_TOKENS_PER_CHAR = 1 / 2.8     # finché non c'è un lotto già fatto da cui misurarlo
-DEFAULT_OUTPUT_PER_NOTE = 300         # token di risposta (ragionamento compreso) per vocale
+DEFAULT_OUTPUT_PER_NOTE = 300         # token di ragionamento e di contorno per vocale, oltre al testo
+OUTPUT_TEXT_FACTOR = 1.1              # il testo rivisto è lungo più o meno come la trascrizione
+TEXT_MODE_SINCE = "2026-12-06T17:00:00+00:00"   # lotti mandati con le regole del testo scorrevole
+REJECTED = "Revisione scartata: il testo di Claude era troppo diverso dal vocale"
 
 SYSTEM = """\
 Rivedi le trascrizioni automatiche dei messaggi vocali di una chat di gruppo su Telegram, in \
-italiano. Le ha fatte Whisper, un riconoscimento vocale che ogni tanto capisce male le parole. Il \
-tuo compito è trovare quegli errori e dire come vanno scritte le parole giuste: chi legge vuole il \
-testo di quello che è stato detto davvero, non un testo più bello.
+italiano. Le ha fatte Whisper, un riconoscimento vocale che spesso non mette la punteggiatura, mette \
+le maiuscole a caso e ogni tanto capisce male le parole: così il testo non si legge bene. Il tuo \
+compito è restituire, per ogni vocale, quello che è stato detto scritto in un italiano scorrevole: \
+diviso in frasi, con la punteggiatura giusta e senza gli errori del riconoscimento. È una \
+trascrizione, non un riassunto né una riscrittura: chi legge deve ritrovare le parole di chi parla.
 {context}
 Ricevi una giornata della chat in ordine di tempo, con i messaggi numerati tra parentesi quadre: \
 messaggi scritti, trascrizioni dei vocali e, in cima, le ultime righe dei giorni prima. Rivedi solo \
 i vocali segnati «DA RIVEDERE»; tutto il resto serve come contesto.
 
-Correggi solo quando dal contesto è chiaro che cosa è stato detto: la frase, il resto del vocale, \
-gli altri messaggi, le persone del gruppo, fatti, luoghi e nomi noti. Errori tipici di Whisper:
-- nomi di persone, luoghi, locali, marche, giochi, film o squadre storpiati;
-- parole che non esistono, o che nella frase non hanno senso, al posto di parole dal suono simile;
-- parole spezzate in due o fuse insieme, articoli e preposizioni attaccati alla parola sbagliata.
+Per ogni vocale da rivedere:
+- punteggiatura: dividi il testo in frasi e metti punti, virgole, due punti, punti interrogativi ed \
+esclamativi e virgolette dove servono per leggerlo bene; maiuscola a inizio frase e nei nomi \
+propri, minuscola altrove; nei vocali lunghi vai a capo quando chi parla cambia argomento;
+- parole capite male: correggi tutte quelle che dal contesto (la frase, il resto del vocale, gli \
+altri messaggi, le persone del gruppo, fatti, luoghi e nomi noti) risultano sbagliate: nomi \
+storpiati, parole che non esistono o che nella frase non hanno senso al posto di parole dal suono \
+simile, parole spezzate o fuse, articoli e preposizioni attaccati male, verbi e accordi sbagliati \
+per colpa del riconoscimento (ha/ho, e/è, a/ha, anno/hanno, c'è/ce, se/si…);
+- parole perse o doppie: aggiungi una parola solo se Whisper l'ha chiaramente persa e senza non si \
+capisce la frase; togli le parole ripetute per errore («il il») e i suoni di esitazione (ehm, mmm).
 
 Lascia com'è:
-- il modo di parlare: italiano parlato e informale, dialetti e cadenze regionali, troncamenti, \
-soprannomi, parolacce, parole straniere, errori di grammatica di chi parla, ripetizioni, frasi \
-lasciate a metà;
-- la punteggiatura e le maiuscole, a meno che non facciano parte di una parola da correggere;
+- il modo di parlare: italiano parlato e informale, espressioni dialettali e regionali, \
+troncamenti, soprannomi, parolacce, parole straniere, intercalari, ripetizioni volute («molto, \
+molto»), l'ordine delle parole; le frasi lasciate a metà restano a metà (chiudile con «…»);
+- il contenuto: non aggiungere niente che non sia stato detto, non togliere niente, non \
+riassumere, non spiegare, non cambiare il senso, non rendere il testo più elegante;
 - le parole rare, gergali o scherzose ma possibili.
-Nel dubbio non correggere.
+Se non sei sicuro di una parola, lasciala com'era.
 
-Se un pezzo non ha senso e non riesci a capire che cosa è stato detto, non inventare: mettilo tra \
-i dubbi con una nota breve («non si capisce», oppure «forse “…”» se hai un'ipotesi ragionevole).
+Se un pezzo non ha senso e non riesci a capire che cosa è stato detto, non inventare: lascialo com'è \
+e mettilo tra i dubbi con una nota breve («non si capisce», oppure «forse “…”» se hai un'ipotesi \
+ragionevole).
 
 Come scrivere la risposta:
-- correzioni: «n» è il numero del vocale; «originale» è il pezzo da sostituire, copiato esattamente \
-dal testo del vocale (stesse lettere, maiuscole, apostrofi e punteggiatura), fatto di parole intere \
-e il più corto possibile; «corretto» è come va scritto; «motivo» spiega il perché a chi legge, in \
-poche parole (al massimo 12). La correzione vale per tutte le volte che quel pezzo compare nello \
-stesso vocale: se deve valere per una volta sola, includi le parole vicine che la distinguono.
-- dubbi: «n», «testo» (copiato esattamente come sopra) e «nota».
-Molti vocali non hanno errori: per quelli non scrivere niente. Se non trovi niente, rispondi con due \
-liste vuote.
+- vocali: uno per ogni vocale DA RIVEDERE, anche se non cambia niente; «n» è il numero del vocale e \
+«testo» è il testo rivisto completo, dall'inizio alla fine;
+- dubbi: «n», «testo» (il pezzo incerto copiato esattamente dal tuo testo rivisto: poche parole \
+intere, ma abbastanza da non comparire anche altrove nello stesso vocale) e «nota».
 """
 
 SCHEMA = {
     "type": "object",
     "properties": {
-        "correzioni": {"type": "array", "items": {
+        "vocali": {"type": "array", "items": {
             "type": "object",
-            "properties": {"n": {"type": "integer"}, "originale": {"type": "string"},
-                           "corretto": {"type": "string"}, "motivo": {"type": "string"}},
-            "required": ["n", "originale", "corretto", "motivo"],
+            "properties": {"n": {"type": "integer"}, "testo": {"type": "string"}},
+            "required": ["n", "testo"],
             "additionalProperties": False}},
         "dubbi": {"type": "array", "items": {
             "type": "object",
@@ -98,7 +108,7 @@ SCHEMA = {
             "required": ["n", "testo", "nota"],
             "additionalProperties": False}},
     },
-    "required": ["correzioni", "dubbi"],
+    "required": ["vocali", "dubbi"],
     "additionalProperties": False,
 }
 
@@ -210,10 +220,16 @@ def _today(cfg: dict) -> str:
     return datetime.now(ZoneInfo(cfg["timezone"])).date().isoformat()
 
 
-def pending_days(conn, cfg: dict, first: str | None = None, last: str | None = None) -> list[str]:
+# Vocali da rivedere; con «redo» anche quelli rivisti da Claude Code con le regole di prima
+# (solo le parole sbagliate, senza punteggiatura), da rifare con quelle del testo scorrevole.
+TODO = "review_status IS NULL"
+TODO_REDO = f"(review_status IS NULL OR (review_status = 'done' AND review_mode IS NULL AND review_model = 'claude-code'))"
+
+
+def pending_days(conn, cfg: dict, first: str | None = None, last: str | None = None, redo: bool = False) -> list[str]:
     """Giorni già finiti con vocali trascritti e non ancora rivisti."""
     q = ("SELECT DISTINCT day FROM messages WHERE chat_id = ? AND transcript_status = 'done' "
-         "AND review_status IS NULL AND day < ?")
+         f"AND {TODO_REDO if redo else TODO} AND day < ?")
     args: list = [_chat_id(conn), _today(cfg)]
     if first:
         q += " AND day >= ?"
@@ -258,8 +274,8 @@ def _line(r, who: str, num: int | None, target: bool, limit: int | None = None) 
     else:
         label = LABELS.get(kind, "contenuto")
         parts = []
-        if r["transcript_status"] == "done":
-            parts.append((r["review_text"] or r["transcript"] or "").strip())
+        if r["transcript_status"] == "done":     # da rivedere: il testo di Whisper; contesto: quello rivisto
+            parts.append(((r["transcript"] if target else r["review_text"] or r["transcript"]) or "").strip())
         elif kind in ("voice", "video_note"):
             label += " non trascritto"
         parts.append(text)
@@ -317,15 +333,16 @@ def build_requests(conn, cfg: dict, days: list[str], model: str | None = None) -
     system = system_prompt(cfg)
     out = []
     for day in days:
-        ids = {r[0] for r in conn.execute(
-            "SELECT id FROM messages WHERE chat_id = ? AND day = ? AND transcript_status = 'done' "
-            "AND review_status IS NULL", (chat_id, day))}
-        if not ids:
+        rows = conn.execute(
+            "SELECT id, length(transcript) FROM messages WHERE chat_id = ? AND day = ? AND transcript_status = 'done' "
+            "AND review_status IS NULL", (chat_id, day)).fetchall()
+        if not rows:
             continue
-        prompt, nmap = day_prompt(conn, chat_id, day, ids, names)
+        prompt, nmap = day_prompt(conn, chat_id, day, {r[0] for r in rows}, names)
         if nmap:
             out.append({"custom_id": ID_PREFIX + day, "params": request_params(cfg, system, prompt, model),
-                        "targets": nmap, "chars": len(system) + len(prompt)})
+                        "targets": nmap, "chars": len(system) + len(prompt),
+                        "out_chars": sum(r[1] or 0 for r in rows)})
     return out
 
 
@@ -336,16 +353,25 @@ def estimate(conn, cfg: dict, days: list[str], model: str | None = None) -> dict
     chars = sum(r["chars"] for r in reqs)
     notes = sum(len(r["targets"]) for r in reqs)
     tpc, opn, measured = _ratios(conn, model)
-    t_in, t_out = int(chars * tpc), int(notes * opn)
+    t_in, t_out = int(chars * tpc), _output_tokens(notes, sum(r["out_chars"] for r in reqs), tpc, opn, measured)
     return {"days": len(reqs), "notes": notes, "input_tokens": t_in, "output_tokens": t_out, "model": model,
             "cost": cost_usd(model, {"in": t_in, "out": t_out}), "measured": measured}
+
+
+def _output_tokens(notes: int, out_chars: int, tpc: float, opn: float, measured: bool) -> int:
+    """Token di risposta: misurati per vocale sui lotti già fatti, altrimenti il testo rivisto
+    (lungo come la trascrizione) più ragionamento e contorno."""
+    if measured:
+        return int(notes * opn)
+    return int(out_chars * tpc * OUTPUT_TEXT_FACTOR) + notes * DEFAULT_OUTPUT_PER_NOTE
 
 
 def _ratios(conn, model: str) -> tuple[float, float, bool]:
     """Token per carattere in entrata e token di risposta per vocale: misurati sui lotti già fatti
     con quel modello, altrimenti valori di massima."""
     h = conn.execute("SELECT SUM(chars), SUM(input_tokens), SUM(notes), SUM(output_tokens) FROM review_batches "
-                     "WHERE ended_at IS NOT NULL AND model = ? AND input_tokens > 0", (model,)).fetchone()
+                     "WHERE ended_at IS NOT NULL AND model = ? AND input_tokens > 0 AND created_at >= ?",
+                     (model, TEXT_MODE_SINCE)).fetchone()
     if h and h[0] and h[1] and h[2]:
         return h[1] / h[0], h[3] / h[2], True
     return DEFAULT_TOKENS_PER_CHAR, DEFAULT_OUTPUT_PER_NOTE, False
@@ -362,19 +388,21 @@ def month_costs(conn, cfg: dict) -> dict:
     first = (date.fromisoformat(today) - timedelta(days=30)).isoformat()
     names = _names(conn, cfg)
     system = system_prompt(cfg)
-    chars = notes = 0
+    chars = notes = out_chars = 0
     days = [r[0] for r in conn.execute("SELECT DISTINCT day FROM messages WHERE chat_id = ? AND day >= ? AND day < ? "
                                        "AND transcript_status = 'done'", (chat_id, first, today))]
     for day in days:
-        ids = {r[0] for r in conn.execute("SELECT id FROM messages WHERE chat_id = ? AND day = ? "
-                                          "AND transcript_status = 'done'", (chat_id, day))}
-        prompt, nmap = day_prompt(conn, chat_id, day, ids, names)
+        rows = conn.execute("SELECT id, length(transcript) FROM messages WHERE chat_id = ? AND day = ? "
+                            "AND transcript_status = 'done'", (chat_id, day)).fetchall()
+        prompt, nmap = day_prompt(conn, chat_id, day, {r[0] for r in rows}, names)
         chars += len(system) + len(prompt)
         notes += len(nmap)
+        out_chars += sum(r[1] or 0 for r in rows)
     out = {}
     for model in PRICES:
-        tpc, opn, _ = _ratios(conn, model)
-        out[model] = round(cost_usd(model, {"in": int(chars * tpc), "out": int(notes * opn)}) or 0, 2)
+        tpc, opn, measured = _ratios(conn, model)
+        t_out = _output_tokens(notes, out_chars, tpc, opn, measured)
+        out[model] = round(cost_usd(model, {"in": int(chars * tpc), "out": t_out}) or 0, 2)
     return out
 
 
@@ -474,8 +502,12 @@ def _parse(message) -> dict | None:
         return None
     if not isinstance(data, dict):
         return None
-    return {"correzioni": [x for x in data.get("correzioni") or [] if isinstance(x, dict)],
-            "dubbi": [x for x in data.get("dubbi") or [] if isinstance(x, dict)]}
+    out = {"dubbi": [x for x in data.get("dubbi") or [] if isinstance(x, dict)]}
+    if isinstance(data.get("vocali"), list):          # testo scorrevole (da v0.6)
+        out["vocali"] = [x for x in data["vocali"] if isinstance(x, dict)]
+    else:                                             # solo le parole da correggere (fino a v0.5)
+        out["correzioni"] = [x for x in data.get("correzioni") or [] if isinstance(x, dict)]
+    return out
 
 
 def apply_results(conn, batch_id: str, results) -> dict:
@@ -490,7 +522,7 @@ def apply_results(conn, batch_id: str, results) -> dict:
         chat_id = _chat_id(conn)
         targets = json.loads(row["targets"])
         tot = {"done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0, "stale": 0, "redone": 0,
-               "failed": 0, "retry": 0}
+               "rejected": 0, "omitted": 0, "failed": 0, "retry": 0}
         usage = {"in": 0, "out": 0, "cache_w": 0, "cache_r": 0}
         seen = set()
         for res in results:
@@ -524,6 +556,7 @@ def apply_results(conn, batch_id: str, results) -> dict:
         for cid, nmap in targets.items():
             if cid not in seen:
                 tot["retry"] += _requeue(conn, chat_id, list(nmap.values()))
+        tot["failed"] += tot["rejected"]        # testo troppo diverso dal vocale: anche questi non riusciti
         cost = cost_usd(row["model"], usage)
         outcome = (f"{tot['done']} rivisti ({tot['changed']} con correzioni: {tot['fixes']} correzioni, "
                    f"{tot['doubts']} dubbi)" + (f", {tot['failed']} non riusciti" if tot["failed"] else "")
@@ -546,17 +579,26 @@ def apply_day(conn, chat_id: int, nmap: dict, data: dict, model: str, *,
     """Applica la risposta di un giorno ai vocali di «nmap» che sono ancora nello stato «expect»
     ('queued' per l'API, None per Claude Code) e, se c'è «sha», ancora con la stessa trascrizione.
     Con «redo» la riapplica anche ai vocali già rivisti da quel modello: la risposta è cambiata
-    (le correzioni partono sempre dalla trascrizione di Whisper, che resta com'era)."""
+    (si parte sempre dalla trascrizione di Whisper, che resta com'era).
+
+    La risposta ha il testo rivisto di ogni vocale («vocali», da v0.6) oppure, nelle risposte
+    di prima, solo le parole da correggere («correzioni»)."""
+    rewrite = "vocali" in data
+    texts: dict = {}
+    for v in data.get("vocali") or []:
+        if isinstance(v.get("testo"), str):
+            texts[str(v.get("n"))] = v["testo"]
     fixes, doubts = defaultdict(list), defaultdict(list)
     for c in data.get("correzioni") or []:
         fixes[str(c.get("n"))].append(c)
     for d in data.get("dubbi") or []:
         doubts[str(d.get("n"))].append(d)
-    st = {"done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0, "stale": 0, "redone": 0}
+    st = {"done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0, "stale": 0, "redone": 0,
+          "rejected": 0, "omitted": 0}
     now = D.now_iso()
     for num, mid in nmap.items():
-        r = conn.execute("SELECT transcript, review_status, review_model FROM messages WHERE chat_id = ? AND id = ?",
-                         (chat_id, mid)).fetchone()
+        r = conn.execute("SELECT transcript, review_status, review_model, review_mode FROM messages "
+                         "WHERE chat_id = ? AND id = ?", (chat_id, mid)).fetchone()
         again = r is not None and redo is not None and r["review_status"] == "done" and r["review_model"] == redo
         if r is None or (r["review_status"] != expect and not again):   # ritrascritto o già rivisto nel frattempo
             st["stale"] += 1
@@ -564,17 +606,31 @@ def apply_day(conn, chat_id: int, nmap: dict, data: dict, model: str, *,
         if sha is not None and sha.get(str(mid)) != _sha(r["transcript"]):
             st["stale"] += 1
             continue
-        e = apply_edits(r["transcript"] or "", fixes.get(num, []), doubts.get(num, []))
+        orig = r["transcript"] or ""
+        if rewrite:
+            if num not in texts:
+                st["omitted"] += 1                   # Claude l'ha saltato: resta il testo di Whisper
+            e = apply_rewrite(orig, texts.get(num, orig), doubts.get(num, []))
+            if e is None:                            # troppo diverso dal vocale: non ci si fida
+                st["rejected"] += 1
+                if not again:
+                    conn.execute("UPDATE messages SET review_status = 'failed', review_error = ?, review_model = ?, "
+                                 "reviewed_at = ? WHERE chat_id = ? AND id = ?",
+                                 (REJECTED, model, now, chat_id, mid))
+                continue
+        else:
+            e = apply_edits(orig, fixes.get(num, []), doubts.get(num, []))
+        new_text = e.text if e.text not in (orig, orig.strip()) else None
         conn.execute("UPDATE messages SET review_status = 'done', review_text = ?, review_marks = ?, "
-                     "review_fixes = ?, review_doubts = ?, review_model = ?, review_error = NULL, reviewed_at = ? "
-                     "WHERE chat_id = ? AND id = ?",
-                     (e.text if e.fixes else None, json.dumps(e.marks, ensure_ascii=False) if e.marks else None,
-                      e.fixes, e.doubts, model, now, chat_id, mid))
-        if again:
+                     "review_fixes = ?, review_doubts = ?, review_model = ?, review_error = NULL, reviewed_at = ?, "
+                     "review_mode = ? WHERE chat_id = ? AND id = ?",
+                     (new_text, json.dumps(e.marks, ensure_ascii=False) if e.marks else None,
+                      e.fixes, e.doubts, model, now, "testo" if rewrite else None, chat_id, mid))
+        if again and not (rewrite and r["review_mode"] is None):   # con le regole di prima conta come nuova
             st["redone"] += 1
             continue
         st["done"] += 1
-        st["changed"] += 1 if e.fixes else 0
+        st["changed"] += 1 if new_text else 0
         st["fixes"] += e.fixes
         st["doubts"] += e.doubts
         st["skipped"] += e.skipped
@@ -596,13 +652,15 @@ In «giorni/» c'è un file per ogni giornata della chat da rivedere. Per ogni g
 2. segui le istruzioni qui sotto, le stesse che riceve Claude tramite l'API;
 3. scrivi la risposta in «risposte/AAAA-MM-GG.json» (stessa data del file letto): un solo
    oggetto JSON, senza altro testo, nella forma
-   {"correzioni": [{"n": 3, "originale": "…", "corretto": "…", "motivo": "…"}],
-    "dubbi": [{"n": 5, "testo": "…", "nota": "…"}]}
-   e se non trovi niente: {"correzioni": [], "dubbi": []}
+   {"vocali": [{"n": 3, "testo": "…il testo rivisto completo del vocale…"}],
+    "dubbi": [{"n": 3, "testo": "…", "nota": "…"}]}
+   con un elemento in «vocali» per ogni vocale segnato «DA RIVEDERE» (e «dubbi» vuoto se non
+   ce ne sono).
 
 «n» è il numero tra parentesi quadre di un vocale segnato «DA RIVEDERE»: gli altri messaggi
-servono solo come contesto. «originale» e «testo» vanno copiati carattere per carattere dal
-vocale, altrimenti la correzione non si può applicare. Non modificare nessun altro file.
+servono solo come contesto. Nei dubbi «testo» va copiato carattere per carattere dal tuo testo
+rivisto. Il file deve essere JSON valido: dentro le stringhe gli a capo si scrivono \\n e le
+virgolette doppie \\" (le virgolette «» si scrivono come sono). Non modificare nessun altro file.
 
 ## Istruzioni
 
@@ -614,8 +672,9 @@ def _sha(text: str | None) -> str:
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:16]
 
 
-def export_days(conn, cfg: dict, days: list[str], out_dir) -> dict:
-    """Scrive in «out_dir» i giorni da rivedere con Claude Code, le istruzioni e la mappa dei vocali."""
+def export_days(conn, cfg: dict, days: list[str], out_dir, redo: bool = False) -> dict:
+    """Scrive in «out_dir» i giorni da rivedere con Claude Code, le istruzioni e la mappa dei vocali.
+    Con «redo» ci sono anche i vocali rivisti da Claude Code con le regole di prima."""
     out_dir = Path(out_dir)
     for sub in ("giorni", "risposte"):
         (out_dir / sub).mkdir(parents=True, exist_ok=True)
@@ -627,7 +686,8 @@ def export_days(conn, cfg: dict, days: list[str], out_dir) -> dict:
     st = {"days": 0, "notes": 0, "chars": 0}
     for day in days:
         rows = conn.execute("SELECT id, transcript FROM messages WHERE chat_id = ? AND day = ? "
-                            "AND transcript_status = 'done' AND review_status IS NULL", (chat_id, day)).fetchall()
+                            f"AND transcript_status = 'done' AND {TODO_REDO if redo else TODO}",
+                            (chat_id, day)).fetchall()
         if not rows:
             continue
         prompt, nmap = day_prompt(conn, chat_id, day, {r["id"] for r in rows}, names)
@@ -653,18 +713,23 @@ def parse_answer(text: str) -> dict | None:
         data = json.loads(text)
     except json.JSONDecodeError:
         return None
-    if not isinstance(data, dict) or not isinstance(data.get("correzioni"), list) \
-            or not isinstance(data.get("dubbi"), list):
+    if not isinstance(data, dict) or not isinstance(data.get("dubbi"), list):
         return None
 
     def ok(x, keys) -> bool:
         return isinstance(x, dict) and isinstance(x.get("n"), int) and not isinstance(x.get("n"), bool) \
             and all(isinstance(x.get(k), str) for k in keys)
 
-    if not all(ok(c, ("originale", "corretto", "motivo")) for c in data["correzioni"]) \
-            or not all(ok(d, ("testo", "nota")) for d in data["dubbi"]):
+    if not all(ok(d, ("testo", "nota")) for d in data["dubbi"]):
         return None
-    return {"correzioni": data["correzioni"], "dubbi": data["dubbi"]}
+    if isinstance(data.get("vocali"), list):                    # testo scorrevole (da v0.6)
+        if not all(ok(v, ("testo",)) for v in data["vocali"]):
+            return None
+        return {"vocali": data["vocali"], "dubbi": data["dubbi"]}
+    if isinstance(data.get("correzioni"), list) \
+            and all(ok(c, ("originale", "corretto", "motivo")) for c in data["correzioni"]):
+        return {"correzioni": data["correzioni"], "dubbi": data["dubbi"]}   # solo parole (fino a v0.5)
+    return None
 
 
 def import_answers(conn, out_dir) -> dict:
@@ -679,7 +744,8 @@ def import_answers(conn, out_dir) -> dict:
     seen = json.loads(seen_path.read_text()) if seen_path.exists() else {}
     chat_id = _chat_id(conn)
     st = {"days": 0, "done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0, "stale": 0,
-          "unknown": 0, "updated": 0, "redone": 0, "same": 0, "missing": [], "invalid": []}
+          "unknown": 0, "updated": 0, "redone": 0, "same": 0, "rejected": 0, "omitted": 0,
+          "missing": [], "invalid": []}
     try:
         for day, info in sorted(manifest["days"].items()):
             f = out_dir / "risposte" / f"{day}.json"
@@ -695,7 +761,8 @@ def import_answers(conn, out_dir) -> dict:
                 st["invalid"].append(day)
                 continue
             nums = set(info["nmap"])
-            st["unknown"] += sum(1 for x in data["correzioni"] + data["dubbi"] if str(x["n"]) not in nums)
+            st["unknown"] += sum(1 for x in data.get("vocali", []) + data.get("correzioni", []) + data["dubbi"]
+                                 if str(x["n"]) not in nums)
             conn.execute("BEGIN IMMEDIATE")
             try:
                 r = apply_day(conn, chat_id, info["nmap"], data, CC_MODEL, expect=None, sha=info["sha"],
@@ -707,7 +774,7 @@ def import_answers(conn, out_dir) -> dict:
             seen[day] = _sha(raw)
             st["days"] += 1 if r["done"] else 0
             st["updated"] += 1 if r["redone"] else 0
-            for k in ("done", "changed", "fixes", "doubts", "skipped", "stale", "redone"):
+            for k in ("done", "changed", "fixes", "doubts", "skipped", "stale", "redone", "rejected", "omitted"):
                 st[k] += r[k]
     finally:
         tmp = seen_path.with_suffix(".tmp")
@@ -782,6 +849,156 @@ def apply_edits(text: str, fixes: list[dict], doubts: list[dict]) -> Edited:
     return Edited(joined, marks, nf, len(spans) - nf, skipped)
 
 
+# ── Testo rivisto (da v0.6): confronto con la trascrizione di Whisper ───────
+# Claude restituisce il testo intero; qui lo si confronta con quello di Whisper parola per
+# parola, senza badare a maiuscole e punteggiatura, e si segnano le parole cambiate, con quello
+# che aveva scritto Whisper. I suoni di esitazione e le ripetizioni tolti non si segnano.
+
+_WORD = re.compile(r"\S+\s*")
+_FILLER = re.compile(r"e+h+m*|e{2,}|e+m+|u+h+m*|u+m+|h*m{2,}|hm+|mh+")
+
+
+@dataclass
+class _Unit:
+    a: int        # inizio nel testo
+    b: int        # fine, spazi dopo compresi
+    key: str      # la parola per il confronto: minuscola, senza punteggiatura
+
+
+def _key(word: str) -> str:
+    return re.sub(r"[^\w']", "", word.lower().replace("’", "'")).strip("'")
+
+
+def _units(text: str) -> list[_Unit]:
+    """Le parole del testo; la punteggiatura staccata («—», «…») va con la parola prima."""
+    out: list[_Unit] = []
+    lead = None
+    for m in _WORD.finditer(text):
+        k = _key(m.group())
+        if not k:
+            if out:
+                out[-1].b = m.end()
+            elif lead is None:
+                lead = m.start()
+            continue
+        out.append(_Unit(m.start() if lead is None else lead, m.end(), k))
+        lead = None
+    return out
+
+
+def _core(text: str, a: int, b: int) -> tuple[int, int]:
+    """Il pezzo tra la prima e l'ultima lettera: spazi e punteggiatura intorno restano fuori."""
+    x, y = a, b
+    while x < y and not text[x].isalnum():
+        x += 1
+    while y > x and not (text[y - 1].isalnum() or (text[y - 1] in "'’" and y - 2 >= x and text[y - 2].isalnum())):
+        y -= 1
+    if x < y:
+        return x, y
+    return a, a + len(text[a:b].rstrip())
+
+
+def _clean(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _silent(keys: list[str], i1: int, i2: int) -> bool:
+    """Parole tolte da non segnare: esitazioni (ehm, mmm) e ripetizioni («il il», «par… parlavo»)."""
+    n = i2 - i1
+    gone = keys[i1:i2]
+    if keys[i2:i2 + n] == gone or keys[max(0, i1 - n):i1] == gone:
+        return True
+
+    def one(p: int) -> bool:
+        k = keys[p]
+        prev = keys[p - 1] if p > 0 else ""
+        nxt = keys[p + 1] if p + 1 < len(keys) else ""
+        return bool(_FILLER.fullmatch(k)) or k in (prev, nxt) or (len(k) >= 2 and nxt.startswith(k))
+    return all(one(p) for p in range(i1, i2))
+
+
+def apply_rewrite(original: str, revised: str, doubts: list[dict]) -> Edited | None:
+    """Il testo rivisto da Claude con le parole cambiate rispetto a Whisper segnate.
+
+    None se è troppo diverso dal vocale per fidarsi (riscritto, riassunto, allungato): troppe
+    parole di Whisper cambiate o tolte, oppure troppe aggiunte."""
+    text = _clean(revised)
+    ou, ru = _units(original), _units(text)
+    ok, rk = [u.key for u in ou], [u.key for u in ru]
+    if not ru:
+        return Edited(original, None, 0, 0, len(doubts)) if all(_FILLER.fullmatch(k) for k in ok) else None
+    spans: list[list[int]] = []          # [r1, r2, o1, o2]: parole r1..r2 del testo nuovo al posto di o1..o2
+    lost = added = 0
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ok, rk, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        t1, t2 = i1, i2                    # senza le esitazioni ai bordi, che non si segnano
+        while t1 < t2 and _FILLER.fullmatch(ok[t1]):
+            t1 += 1
+        while t2 > t1 and _FILLER.fullmatch(ok[t2 - 1]):
+            t2 -= 1
+        if j1 == j2 and (t1 == t2 or _silent(ok, i1, i2)):
+            continue
+        lost += t2 - t1
+        added += j2 - j1
+        if j1 < j2 and t1 < t2:            # parole cambiate
+            spans.append([j1, j2, t1, t2])
+        elif j1 > 0:                       # parole aggiunte o tolte: si segnano con quella prima…
+            spans.append([j1 - 1, j2, i1 - 1, t2 if j1 == j2 else i1])
+        else:                              # …oppure, all'inizio, con quella dopo
+            spans.append([0, min(j2 + 1, len(ru)), t1 if j1 == j2 else i2, min(i2 + 1, len(ou))])
+    n = len(ou)
+    if lost > max(4, 0.4 * n) or added > max(4, 0.4 * n):
+        return None
+    merged: list[list[int]] = []
+    for s in sorted(spans):
+        if merged and s[0] <= merged[-1][1]:            # si toccano: un pezzo solo
+            m = merged[-1]
+            m[1], m[2], m[3] = max(m[1], s[1]), min(m[2], s[2]), max(m[3], s[3])
+        else:
+            merged.append(list(s))
+    fixes = []
+    for r1, r2, o1, o2 in merged:
+        a, b = _core(text, ru[r1].a, ru[r2 - 1].b)
+        oa, ob = _core(original, ou[o1].a, ou[o2 - 1].b) if o2 > o1 else (0, 0)
+        fixes.append((a, b, {"t": text[a:b], "o": original[oa:ob]}))
+
+    out: list[tuple] = []
+    skipped = 0
+
+    def free(a: int, b: int) -> bool:
+        return all(b <= s or a >= e for s, e, _ in out)
+
+    for d in doubts:                       # i dubbi prima: dove Claude non è sicuro conta quello
+        places = [p for p in _occurrences(text, str(d.get("testo") or "")) if free(*p)]
+        if not places:
+            skipped += 1
+            continue
+        for a, b in places:
+            note = str(d.get("nota") or "").strip()
+            was = [f[2]["o"] for f in fixes if f[0] < b and f[1] > a and f[2]["o"]]
+            if was:                        # parole cambiate nel pezzo incerto: si dice che cosa c'era
+                note = (note + " " if note else "") + "(Whisper aveva scritto «" + " … ".join(was) + "»)"
+            out.append((a, b, {"t": text[a:b], "d": note}))
+    out += [f for f in fixes if free(f[0], f[1])]
+    if not out:
+        return Edited(text, [text] if text != original.strip() else None, 0, 0, skipped)
+    out.sort(key=lambda s: s[0])
+    marks: list = []
+    pos = 0
+    for a, b, piece in out:
+        if a > pos:
+            marks.append(text[pos:a])
+        marks.append(piece)
+        pos = b
+    if pos < len(text):
+        marks.append(text[pos:])
+    nf = sum(1 for *_, p in out if "o" in p)
+    return Edited(text, marks, nf, len(out) - nf, skipped)
+
+
 # ── Riepilogo ───────────────────────────────────────────────────────────────
 
 def counts(conn) -> dict:
@@ -792,7 +1009,8 @@ def counts(conn) -> dict:
                   COALESCE(SUM(review_status = 'failed'), 0)                            AS failed,
                   COALESCE(SUM(review_status = 'done' AND review_text IS NOT NULL), 0)  AS changed,
                   COALESCE(SUM(review_fixes), 0)                                        AS fixes,
-                  COALESCE(SUM(review_doubts), 0)                                       AS doubts
+                  COALESCE(SUM(review_doubts), 0)                                       AS doubts,
+                  COALESCE(SUM(review_status = 'done' AND review_mode IS NULL), 0)      AS old
            FROM messages""").fetchone()
     out = {k: r[k] for k in r.keys()}
     b = conn.execute("SELECT COUNT(*), COALESCE(SUM(cost_usd), 0) FROM review_batches").fetchone()

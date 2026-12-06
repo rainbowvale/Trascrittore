@@ -44,9 +44,9 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
    del tempo reale). Niente servizi cloud, niente costi, l'audio non esce dal Mac.
    Un filtro toglie le «allucinazioni» tipiche di Whisper in italiano (es. «Sottotitoli
    creati dalla comunità Amara.org»).
-3. **Revisione (facoltativa).** Claude rilegge le trascrizioni dei giorni già chiusi e
-   segnala solo correzioni mirate e punti incerti. I risultati arrivano entro qualche ora e
-   li raccoglie il giro successivo.
+3. **Revisione (facoltativa).** Claude rilegge le trascrizioni dei giorni già chiusi e le
+   rende scorrevoli: frasi, punteggiatura e parole capite male, senza riassumere né
+   riscrivere. I risultati arrivano entro qualche ora e li raccoglie il giro successivo.
 4. **Pubblicazione.** Dall'archivio si crea una copia di sola lettura con l'indice di
    ricerca e la si carica sul server, al posto della precedente. Durante una
    trascrizione lunga, come la prima, la copia si aggiorna ogni 20 minuti.
@@ -149,25 +149,32 @@ Log: `data/logs/trascrittore.log` (worker) e `data/logs/launchd.log` (avvii auto
 
 ## Revisione con Claude
 
-Whisper a volte sbaglia nomi, parole rare o frasi dette male. Claude rilegge ogni giornata
-già chiusa, con i messaggi scritti intorno come contesto, e risponde solo con correzioni
-mirate (parola sbagliata → parola giusta, con il motivo) e con i punti che restano incerti.
-Non riscrive le frasi e non tocca lo stile, il dialetto o la punteggiatura.
+Whisper spesso non mette la punteggiatura, mette le maiuscole a caso e a volte sbaglia nomi,
+parole rare o frasi dette male: ne esce un blocco unico che si legge a fatica. Claude rilegge
+ogni giornata già chiusa, con i messaggi scritti intorno come contesto, e restituisce il testo
+di ogni vocale in un italiano scorrevole: diviso in frasi, con la punteggiatura, con le parole
+capite male corrette e senza esitazioni («ehm») né parole ripetute per sbaglio. Resta una
+trascrizione: non riassume, non aggiunge niente e lascia il modo di parlare, il dialetto e le
+parole di chi parla. I pezzi che non si capiscono restano com'erano e sono segnati come incerti.
 
-- La trascrizione di Whisper resta nell'archivio: la correzione è un livello in più.
-- Nella web-app i vocali riletti da Claude hanno l'etichetta «Rivisto dall'AI», anche
-  quando non c'era niente da correggere. Le parole corrette sono evidenziate in verde:
-  toccandole si vede che cosa aveva scritto Whisper e perché è cambiata. I punti incerti sono sottolineati a puntini.
+- La trascrizione di Whisper resta nell'archivio: il testo rivisto è un livello in più. Il Mac
+  lo confronta parola per parola con quello di Whisper e scarta le risposte troppo diverse dal
+  vocale (riscritto, riassunto o allungato): quei vocali restano con il testo di Whisper e
+  risultano «non riusciti».
+- Nella web-app i vocali riletti da Claude hanno l'etichetta «Rivisto dall'AI». Le parole
+  cambiate sono evidenziate in verde: toccandole si vede che cosa aveva scritto Whisper.
+  Punteggiatura e maiuscole non si evidenziano. I punti incerti sono sottolineati a puntini.
   «Mostra il testo di Whisper» fa vedere l'originale.
-- La ricerca trova sia le parole corrette sia quelle di Whisper. Gli export usano il testo
-  corretto, con «(?)» dopo i punti incerti.
+- La ricerca trova sia il testo rivisto sia quello di Whisper. Gli export usano il testo
+  rivisto, con «(?)» dopo i punti incerti.
 - Le richieste passano dalla Batch API di Anthropic, che costa la metà. I risultati di
   solito arrivano entro un'ora (al massimo in 24) e il giro successivo li raccoglie da solo.
 - Ad Anthropic va solo il testo: i messaggi del giorno e gli ultimi 12 prima di quel
   giorno, con i nomi di chi scrive. Mai l'audio. Anthropic non usa i dati mandati tramite
   API per addestrare i modelli.
-- Costi indicativi con `claude-opus-5-5`: circa 1 $ per un mese di vocali, circa 17 $ per
-  tutti i circa 4.000 vocali da aprile 2025, poi pochi centesimi al giorno.
+- Costi indicativi con `claude-opus-5-5`: circa 1,50 $ per un mese di vocali, circa 30 $
+  per tutti i circa 4.000 vocali da aprile 2025, poi pochi centesimi al giorno. Claude
+  riscrive ogni vocale per intero, quindi la risposta pesa più della lettura.
   `./trascrittore review` mostra la stima aggiornata, che dopo il primo invio usa i
   consumi misurati.
 
@@ -183,8 +190,8 @@ alto a destra):
 - **Modello.** Claude Opus 5.5 (consigliato), Sonnet 5.5, Haiku 5.5 o Fable 5.2. Accanto a
   ognuno c'è il costo stimato al mese, calcolato sui vocali degli ultimi 30 giorni.
 - **Ragionamento (effort).** Basso, medio o alto. Per questo lavoro il consigliato è
-  **medio**: si tratta di riconoscere le parole capite male usando il contesto della
-  giornata, e medio basta. Alto costa di più e qui aggiunge poco.
+  **medio**: si tratta di dividere le frasi, mettere la punteggiatura e riconoscere le
+  parole capite male usando il contesto della giornata, e medio basta. Alto costa di più e qui aggiunge poco.
 - **Revisione automatica.** L'interruttore. La prima volta che si accende vale da quel
   giorno in poi: i giorni precedenti sono l'arretrato (vedi sotto).
 
@@ -234,6 +241,7 @@ Poi `./trascrittore review --check` verifica l'accesso senza spendere niente.
 | `./trascrittore review --model claude-sonnet-5-5 --month …` | usa un altro modello per questo invio |
 | `./trascrittore review --cancel` | ferma la revisione in corso |
 | `./trascrittore review --export --all` | scrive i giorni da rivedere in file per Claude Code (vedi sotto) |
+| `./trascrittore review --export --redo --all` | come sopra, più i vocali rivisti con le regole di prima (fino alla v0.5), da rifare |
 | `./trascrittore review --import` | applica le risposte scritte da Claude Code e aggiorna la web-app |
 
 Senza `--wait` i risultati li raccoglie il giro automatico successivo, oppure un nuovo
@@ -268,6 +276,12 @@ Applica le risposte e aggiorna la web-app. Si può ripetere quando si vuole: sal
 risposte già applicate e riapplica quelle ritoccate dopo. Lascia stare i vocali che nel
 frattempo sono stati ritrascritti o rivisti con l'API. Anche `data/claude-code/` resta sul
 Mac, fuori da git.
+
+Fino alla versione 0.5 la revisione correggeva solo le parole sbagliate e lasciava la
+punteggiatura di Whisper. `./trascrittore status` dice quanti vocali sono stati rivisti così;
+`--export --redo` li esporta di nuovo, partendo dal testo di Whisper, per rifarli con le regole
+del testo scorrevole. Se la risposta nuova è troppo diversa dal vocale resta la revisione di
+prima.
 
 ## Backup e cambio di Mac
 

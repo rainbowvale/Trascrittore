@@ -393,10 +393,11 @@
     const nd = m.marks.filter((p) => p && p.d !== undefined).length;
     const what = [nf ? plural(nf, 'correzione', 'correzioni') : '', nd ? plural(nd, 'punto incerto', 'punti incerti') : '']
       .filter(Boolean).join(' e ');
+    const og = Boolean(m.review);       // il testo è cambiato, anche solo nella punteggiatura
     return `<p class="tr rv">${reviewedText(m.marks)}</p>`
-      + (nf ? `<p class="tr og" hidden>${linkify(m.transcript || '')}</p>` : '')
+      + (og ? `<p class="tr og" hidden>${linkify(m.transcript || '')}</p>` : '')
       + `<div class="rv-foot"><span class="rv-what">${what}</span>`
-      + (nf ? '<button type="button" class="linkbtn" data-og aria-pressed="false">Mostra il testo di Whisper</button>' : '')
+      + (og ? '<button type="button" class="linkbtn" data-og aria-pressed="false">Mostra il testo di Whisper</button>' : '')
       + '</div>';
   }
 
@@ -695,7 +696,7 @@
     return `<section class="card set" aria-labelledby="set-effort"><h2 id="set-effort">Ragionamento (effort)</h2>
       <p class="set-help">Quanto Claude ci pensa prima di rispondere. Più alto è più attento ai casi difficili, ma più lento e più caro.</p>
       <div class="seg" role="group" aria-labelledby="set-effort">${btns}</div>
-      <p class="set-note">Consigliato: <b>medio</b>. Per trovare le parole capite male basta. «Alto» costa di più e qui aggiunge poco.</p>
+      <p class="set-note">Consigliato: <b>medio</b>. Per sistemare punteggiatura e parole capite male basta. «Alto» costa di più e qui aggiunge poco.</p>
       ${flash('effort')}</section>`;
   }
 
@@ -1109,7 +1110,7 @@
     $('.tr.rv', box).hidden = showOrig;
     $('.tr.og', box).hidden = !showOrig;
     btn.setAttribute('aria-pressed', String(showOrig));
-    btn.textContent = showOrig ? 'Mostra il testo corretto' : 'Mostra il testo di Whisper';
+    btn.textContent = showOrig ? 'Mostra il testo rivisto' : 'Mostra il testo di Whisper';
   }
 
   document.addEventListener('click', (ev) => {

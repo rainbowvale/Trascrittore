@@ -35,18 +35,20 @@ TEXTS = [
     "Guardate qui https://example.org/articolo", "Ok perfetto", "Che giornata ragazzi…",
     "Domani piove di nuovo", "Chi viene sabato?", "Io ci sono!", "Sono in treno, vi chiamo dopo",
 ]
-# Trascrizioni «di Whisper» con qualche errore tipico, e la revisione finta di Claude:
-# (testo, correzioni, dubbi) nello stesso formato delle risposte vere.
+# Trascrizioni «di Whisper» (senza punteggiatura, con qualche parola capita male) e la
+# revisione finta di Claude: (testo, testo rivisto, dubbi) nello stesso formato delle risposte vere.
 VOICES = [
-    ("Allora ragazzi, vi racconto com'è andata oggi: sono uscito presto, c'era un traffico a surdo "
-     "e alla fine sono arrivato in ufficio alle nove e mezza. Però il caffè era buono.",
-     [{"originale": "a surdo", "corretto": "assurdo", "motivo": "Parola spezzata in due"}], []),
-    ("Ciao! Ti volevo dire che sabato sera facciamo la piazza a casa mia, portate solo da bere.",
-     [{"originale": "piazza", "corretto": "pizza", "motivo": "Si parla di una cena a casa"}], []),
-    ("Niente, ho provato a sistemare la bici ma la catena continua a saltare. Domani la porto dal meccanico.",
-     [], [{"testo": "continua a saltare", "nota": "Forse «continua a slittare»: audio poco chiaro"}]),
-    ("Ragazzi che ridere, mio figlio stamattina mi ha chiesto se da piccolo esistevano già i dinosauri.",
-     [], []),
+    ("allora ragazzi vi racconto com'è andata oggi sono uscito presto c'era un traffico a surdo "
+     "e alla fine sono arrivato in ufficio alle nove e mezza però il caffè era buono",
+     "Allora, ragazzi, vi racconto com'è andata oggi: sono uscito presto, c'era un traffico assurdo "
+     "e alla fine sono arrivato in ufficio alle nove e mezza. Però il caffè era buono.", []),
+    ("ciao ti volevo dire che sabato sera facciamo la piazza a casa mia portate solo da bere",
+     "Ciao! Ti volevo dire che sabato sera facciamo la pizza a casa mia: portate solo da bere.", []),
+    ("niente ha provato a sistemare la bici ma la catena continua a saltare domani la porto dal meccanico",
+     "Niente, ho provato a sistemare la bici, ma la catena continua a saltare. Domani la porto dal meccanico.",
+     [{"testo": "continua a saltare", "nota": "Forse «continua a slittare»: audio poco chiaro"}]),
+    ("ragazzi che ridere mio figlio stamattina mi ha chiesto se da piccolo esistevano già i dinosauri",
+     "Ragazzi, che ridere! Mio figlio stamattina mi ha chiesto se da piccolo esistevano già i dinosauri.", []),
 ]
 REVIEWED_DAYS = 40     # i primi giorni sono già rivisti dall'AI…
 QUEUED_DAYS = 46       # …alcuni sono «in revisione», gli altri ancora da rivedere
@@ -80,14 +82,14 @@ for day in range(0, 75):
         }
         D.upsert_message(conn, rec)
         if kind == "voice" and day < 70:       # gli ultimi giorni restano «in coda»
-            text, fixes, doubts = random.choice(VOICES)
+            text, revised, doubts = random.choice(VOICES)
             conn.execute("UPDATE messages SET transcript_status='done', transcript=? WHERE id=?", (text, mid))
             if day < REVIEWED_DAYS:
-                e = R.apply_edits(text, fixes, doubts)
+                e = R.apply_rewrite(text, revised, doubts)
                 conn.execute(
                     "UPDATE messages SET review_status='done', review_text=?, review_marks=?, review_fixes=?, "
-                    "review_doubts=?, review_model='claude-opus-5-5', reviewed_at=? WHERE id=?",
-                    (e.text if e.fixes else None, json.dumps(e.marks, ensure_ascii=False) if e.marks else None,
+                    "review_doubts=?, review_model='claude-opus-5-5', review_mode='testo', reviewed_at=? WHERE id=?",
+                    (e.text if e.text != text else None, json.dumps(e.marks, ensure_ascii=False) if e.marks else None,
                      e.fixes, e.doubts, D.now_iso(), mid))
             elif day < QUEUED_DAYS:
                 conn.execute("UPDATE messages SET review_status='queued' WHERE id=?", (mid,))

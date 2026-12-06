@@ -485,6 +485,9 @@ def cmd_status(args) -> int:
         if rc["done"]:
             line += f" · {rc['fixes']} correzioni · {rc['doubts']} dubbi"
         print(line + f" · spesa finora {_usd(rc['cost_usd'])}")
+        if rc["old"]:
+            print(f"                  {rc['old']} rivisti con le regole di prima (solo le parole sbagliate, "
+                  "senza punteggiatura): si rifanno con «review --export --redo»")
         row = R.in_flight(conn)
         if row:
             sent = datetime.fromisoformat(row["created_at"]).astimezone(tz).strftime("%d/%m/%Y %H:%M")
@@ -555,7 +558,8 @@ def cmd_review(args) -> int:
             if not (first or last or args.all):
                 print("Indica i giorni da esportare: --month AAAA-MM, --from/--to oppure --all.")
                 return 2
-            st = R.export_days(conn, cfg, R.pending_days(conn, cfg, first, last), cc_dir)
+            st = R.export_days(conn, cfg, R.pending_days(conn, cfg, first, last, redo=args.redo), cc_dir,
+                               redo=args.redo)
             chars = f"{st['chars']:,}".replace(",", ".")
             print(f"✔ Esportati {st['days']} giorni ({st['notes']} vocali, {chars} caratteri) in {cc_dir}.\n"
                   "  Le istruzioni per Claude Code sono in ISTRUZIONI.md; le risposte vanno in risposte/.\n"
@@ -600,9 +604,14 @@ def _review_import(R, conn, cfg: dict, cc_dir: Path) -> int:
         st = R.import_answers(conn, cc_dir)
         if st["done"]:
             print(f"✔ Applicate le risposte di {st['days']} giorni: {st['done']} vocali rivisti, "
-                  f"{st['changed']} con correzioni ({st['fixes']} correzioni, {st['doubts']} dubbi).")
+                  f"{st['changed']} con il testo sistemato ({st['fixes']} correzioni, {st['doubts']} dubbi).")
         else:
             print("Nessuna risposta nuova da applicare.")
+        if st["rejected"]:
+            print(f"  {st['rejected']} vocali scartati: il testo di Claude era troppo diverso da quello di Whisper "
+                  "(restano come prima).")
+        if st["omitted"]:
+            print(f"  {st['omitted']} vocali mancavano nella risposta: restano con il testo di Whisper.")
         if st["updated"]:
             print(f"  Risposte ritoccate dopo l'importazione: {st['updated']} giorni, "
                   f"{st['redone']} vocali aggiornati.")
@@ -664,7 +673,7 @@ def _review_collect(R, conn, cfg: dict, wait: bool) -> int:
         print("I risultati di questa revisione sono già stati applicati.")
         return 0
     t_in, t_out = (f"{res['usage'][k]:,}".replace(",", ".") for k in ("in", "out"))
-    print(f"✔ Revisione finita: {res['done']} vocali rivisti, {res['changed']} con correzioni "
+    print(f"✔ Revisione finita: {res['done']} vocali rivisti, {res['changed']} con il testo sistemato "
           f"({res['fixes']} correzioni, {res['doubts']} dubbi). Costo: {_usd(res['cost'])} "
           f"({t_in} token in entrata, {t_out} in uscita).")
     if res["failed"]:
@@ -892,6 +901,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--import", dest="import_cc", action="store_true",
                    help="applica le risposte scritte da Claude Code e aggiorna la web-app")
     p.add_argument("--dir", dest="cc_dir", help="cartella per --export/--import (predefinita data/claude-code)")
+    p.add_argument("--redo", action="store_true",
+                   help="con --export: anche i vocali rivisti da Claude Code con le regole di prima, da rifare")
     p.set_defaults(fn=cmd_review)
     p = sub.add_parser("run", help="ciclo completo")
     p.add_argument("--if-due", action="store_true", help="aggiorna da Telegram solo se è il momento")
