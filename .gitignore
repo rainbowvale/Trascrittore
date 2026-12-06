@@ -1,0 +1,34 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# IL REPOSITORY È PUBBLICO: qui sotto c'è tutto ciò che NON deve mai finirci.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Dati privati: messaggi, vocali, trascrizioni, sessione Telegram, log
+/data/
+*.session
+*.session-journal
+*.sqlite
+*.sqlite-*
+*.db
+
+# Configurazione locale: credenziali Telegram, host/porta SSH, nomi nel prompt
+/config.local.json
+
+# Web app: segreti (token_secret dell'SSO) e runtime (archivio pubblicato)
+/webapp/lib/config.php
+/webapp/var/*
+!/webapp/var/.htaccess
+!/webapp/var/.gitkeep
+
+# Ambiente locale
+/.venv/
+__pycache__/
+*.pyc
+/.claude/
+
+# OS / temporanei
+.DS_Store
+._*
+*.bak
+*.bak-*
+*.tmp
+*.log

@@ -1,0 +1,4 @@
+# Versioni verificate su macOS (Apple Silicon, Python 3.14) il 2026-12-06.
+telethon==1.46.0
+mlx-whisper==0.4.3
+huggingface_hub>=1.0

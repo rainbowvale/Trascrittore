@@ -1,0 +1,15 @@
+{
+  "telegram": {
+    "chat_title": "Nome della chat"
+  },
+  "transcription": {
+    "initial_prompt": "Messaggi vocali tra amici: Nome1, Nome2, Nome3."
+  },
+  "publish": {
+    "enabled": true,
+    "ssh_host": "IP-o-nome-del-server",
+    "ssh_port": 22,
+    "ssh_user": "utente",
+    "ssh_key": "~/.ssh/chiave_del_server"
+  }
+}

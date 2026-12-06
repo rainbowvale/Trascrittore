@@ -1,0 +1,11 @@
+#!/bin/bash
+# Punto d'ingresso: ./trascrittore <comando>   (./trascrittore --help per l'elenco)
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"     # ffmpeg (Homebrew) serve a Whisper
+export PYTHONPATH="$ROOT/worker${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONUNBUFFERED=1
+if [ ! -x "$ROOT/.venv/bin/python" ]; then
+  echo "Ambiente Python mancante: esegui prima scripts/setup.sh" >&2
+  exit 1
+fi
+exec "$ROOT/.venv/bin/python" -m trascrittore "$@"

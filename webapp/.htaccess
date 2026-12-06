@@ -1,0 +1,40 @@
+# Trascrittore — root di trascrittore.cittadinodelmondo.com (cartella public_html/trascrittore_app)
+Options -Indexes
+DirectoryIndex index.php
+AddDefaultCharset UTF-8
+
+# Il passaggio dal percorso del dominio principale (cittadinodelmondo.com/trascrittore_app/) al
+# sottodominio lo fa index.php, appena il sottodominio risponde (vedi tr_redirect_to_subdomain).
+
+# Niente accesso ai file nascosti (.htaccess, .gitignore, ...) né a copie, log e database
+<FilesMatch "^\.">
+  Require all denied
+</FilesMatch>
+<FilesMatch "\.(sqlite|sqlite-.*|db|log|md|bak|tmp|json|sh|py)$">
+  Require all denied
+</FilesMatch>
+
+# Doppia protezione: le cartelle interne non esistono per il web
+RedirectMatch 404 ^.*/(lib|var)/.*$
+
+# Header di sicurezza + privacy (contenuti privati → non indicizzare, mai in cache)
+<IfModule mod_headers.c>
+  Header always set X-Frame-Options "DENY"
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+  Header always set X-Robots-Tag "noindex, nofollow"
+  Header always set Permissions-Policy "geolocation=(), microphone=(), camera=()"
+  Header always set Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+</IfModule>
+
+# Compressione + cache lunga per gli asset (cache-busting via ?v=filemtime)
+<IfModule mod_deflate.c>
+  AddOutputFilterByType DEFLATE text/html text/css application/javascript application/json text/plain text/markdown
+</IfModule>
+<IfModule mod_headers.c>
+  <FilesMatch "\.(css|js)$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </FilesMatch>
+</IfModule>
+
+# NB: niente php_value qui — LiteSpeed (Hostinger) può rispondere 500.
