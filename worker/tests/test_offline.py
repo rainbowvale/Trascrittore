@@ -435,6 +435,50 @@ def test_review_flow():
     row = conn.execute("SELECT * FROM messages WHERE id = 35").fetchone()
     assert (row["review_status"], row["review_error"]) == ("failed", R.REJECTED)
 
+    # richieste dirette (da v0.6.1): ogni giornata parte subito e si applica appena torna
+    conn.execute("UPDATE messages SET transcript = 'ok ci vediamo a Sisi', " + D.REVIEW_RESET + " WHERE id = 32")
+    conn.execute("UPDATE messages SET " + D.REVIEW_RESET + " WHERE id = 35")
+    conn.commit()
+
+    class Stream:
+        def __init__(self, params):
+            self.params = params
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get_final_message(self):
+            day = self.params["messages"][0]["content"]
+            if "3 maggio" in day:
+                raise R._sdk().APIConnectionError(request=None)
+            return answer({"vocali": [{"n": 2, "testo": "Ok, ci vediamo ad Assisi."}], "dubbi": []}).message
+
+    direct = NS(messages=NS(stream=lambda **params: Stream(params)))
+    seen = []
+    res = R.review_now(conn, cfg, R.pending_days(conn, cfg), client=direct, on_day=lambda d, t: seen.append(d))
+    assert seen == ["2025-05-01"] and (res["done"], res["fixes"], res["retry"]) == (1, 1, 1)
+    assert abs(res["cost"] - (2000 * 4.0 + 500 * 20.0) / 1e6) < 1e-12          # prezzo pieno
+    row = conn.execute("SELECT review_status, review_text, review_mode FROM messages WHERE id = 32").fetchone()
+    assert tuple(row) == ("done", "Ok, ci vediamo ad Assisi.", "testo")
+    assert conn.execute("SELECT review_status FROM messages WHERE id = 35").fetchone()[0] is None   # da rifare
+    assert R.in_flight(conn) is None and R.pending_days(conn, cfg) == ["2025-05-03"]
+
+    class Denied(Stream):
+        def get_final_message(self):
+            raise R._sdk().AuthenticationError("chiave non valida", response=NS(
+                request=None, status_code=401, headers={}), body=None)
+
+    try:
+        R.review_now(conn, cfg, ["2025-05-03"], client=NS(messages=NS(stream=lambda **p: Denied(p))))
+    except R.ReviewError as exc:
+        assert "Accesso a Claude" in str(exc)
+    else:
+        raise AssertionError("chiave non valida senza errore")
+    assert conn.execute("SELECT review_status FROM messages WHERE id = 35").fetchone()[0] is None
+
 
 def test_review_claude_code():
     """Arretrato rivisto con Claude Code: esportazione, risposte scritte a mano, importazione."""

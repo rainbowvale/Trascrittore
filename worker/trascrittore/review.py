@@ -7,9 +7,11 @@ la punteggiatura e senza gli errori del riconoscimento, ma con le parole di chi 
 pezzi che non si capiscono. La trascrizione di Whisper resta com'è; il testo rivisto si salva a
 parte, con le parole cambiate segnate, così la web-app le evidenzia e può mostrare l'originale.
 
-Le richieste vanno all'API delle elaborazioni in blocco (Message Batches): costa la metà e i
-risultati arrivano di solito in pochi minuti (al massimo in 24 ore). Il giro successivo li
-raccoglie. Si rivedono solo i giorni già finiti; all'API va solo testo, mai l'audio.
+Le richieste partono subito, una per giorno e alcune insieme, e le risposte si applicano man
+mano che arrivano: di solito un minuto o due per giornata, a prezzo pieno. Fino alla v0.6 si
+usava l'API delle elaborazioni in blocco (Message Batches), che costa la metà ma può metterci
+ore: un lotto rimasto in sospeso si raccoglie ancora. Si rivedono solo i giorni già finiti;
+all'API va solo testo, mai l'audio.
 """
 from __future__ import annotations
 
@@ -21,8 +23,9 @@ import re
 import time
 import difflib
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -43,7 +46,8 @@ PRICES = {
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
     "claude-fable-5-2": (8.00, 40.00, 0.20),
 }
-BATCH_DISCOUNT = 0.5
+BATCH_DISCOUNT = 0.5                  # solo per i lotti di prima della v0.6.1
+WORKERS = 4                           # giornate mandate a Claude insieme
 DEFAULT_TOKENS_PER_CHAR = 1 / 2.8     # finché non c'è un lotto già fatto da cui misurarlo
 DEFAULT_OUTPUT_PER_NOTE = 300         # token di ragionamento e di contorno per vocale, oltre al testo
 OUTPUT_TEXT_FACTOR = 1.1              # il testo rivisto è lungo più o meno come la trascrizione
@@ -185,7 +189,7 @@ def check_access(cfg: dict, client=None) -> str:
 
 # ── Costi ───────────────────────────────────────────────────────────────────
 
-def cost_usd(model: str, usage: dict, batch: bool = True) -> float | None:
+def cost_usd(model: str, usage: dict, batch: bool = False) -> float | None:
     price = PRICES.get(model)
     if not price:
         return None
@@ -483,6 +487,102 @@ def collect(conn, cfg: dict, *, client=None, wait: bool = False, on_wait=None, p
     return apply_results(conn, row["id"], results)
 
 
+def _totals() -> dict:
+    return {"done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0, "stale": 0, "redone": 0,
+            "rejected": 0, "omitted": 0, "failed": 0, "retry": 0}
+
+
+def _outcome(tot: dict) -> str:
+    return (f"{tot['done']} rivisti ({tot['changed']} con il testo sistemato: {tot['fixes']} correzioni, "
+            f"{tot['doubts']} dubbi)" + (f", {tot['failed']} non riusciti" if tot["failed"] else "")
+            + (f", {tot['retry']} da rimandare" if tot["retry"] else ""))
+
+
+def _apply_message(conn, chat_id: int, nmap: dict, msg, model: str, tot: dict, usage: dict) -> None:
+    """Applica la risposta di Claude per un giorno (dal lotto o da una richiesta diretta)."""
+    ids = list(nmap.values())
+    _add_usage(usage, msg.usage)
+    if msg.stop_reason == "refusal":
+        tot["failed"] += _set_failed(conn, chat_id, ids, "Claude non ha voluto rivedere questo giorno")
+    elif msg.stop_reason == "max_tokens":
+        tot["failed"] += _set_failed(conn, chat_id, ids, "La risposta di Claude è stata troncata")
+    elif (data := _parse(msg)) is None:
+        tot["failed"] += _set_failed(conn, chat_id, ids, "Risposta di Claude illeggibile")
+    else:
+        for k, v in apply_day(conn, chat_id, nmap, data, model).items():
+            tot[k] += v
+
+
+def review_now(conn, cfg: dict, days: list[str], *, client=None, model: str | None = None,
+               on_day=None) -> dict | None:
+    """Manda subito i giorni a Claude, WORKERS alla volta, e applica ogni risposta appena arriva.
+    None se non c'è niente da rivedere. «on_day(giorno, totali)» dopo ogni giornata."""
+    if in_flight(conn) is not None:
+        raise ReviewError("C'è ancora un lotto della revisione in blocco in corso: si raccoglie prima quello.")
+    reqs = build_requests(conn, cfg, days, model)
+    if not reqs:
+        return None
+    sdk = _sdk()
+    client = client or make_client(cfg)
+    model = reqs[0]["params"]["model"]
+    chat_id = _chat_id(conn)
+    rid = "diretta-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+    notes = sum(len(r["targets"]) for r in reqs)
+    conn.execute("INSERT INTO review_batches (id, model, created_at, days, notes, chars, targets) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (rid, model, D.now_iso(), len(reqs), notes, sum(r["chars"] for r in reqs),
+                  json.dumps({r["custom_id"]: r["targets"] for r in reqs})))
+    conn.executemany("UPDATE messages SET review_status = 'queued', review_error = NULL "
+                     "WHERE chat_id = ? AND id = ?",
+                     [(chat_id, mid) for r in reqs for mid in r["targets"].values()])
+    conn.commit()
+    log.info("Revisione: mandati a %s %d giorni (%d vocali)", model, len(reqs), notes)
+
+    def call(r):
+        with client.messages.stream(**r["params"]) as stream:
+            return stream.get_final_message()
+
+    tot = _totals()
+    usage = {"in": 0, "out": 0, "cache_w": 0, "cache_r": 0}
+    fatal = None                  # chiave, credito, accesso: inutile continuare
+    try:
+        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+            futs = {ex.submit(call, r): r for r in reqs}
+            for f in as_completed(futs):
+                if f.cancelled():
+                    continue
+                r = futs[f]
+                ids = list(r["targets"].values())
+                try:
+                    msg = f.result()
+                except (TypeError, sdk.APIError) as exc:
+                    tot["retry"] += _requeue(conn, chat_id, ids)       # si riprova al prossimo giro
+                    if not isinstance(exc, (sdk.RateLimitError, sdk.APIConnectionError, sdk.InternalServerError)):
+                        fatal = fatal or exc
+                        for other in futs:
+                            other.cancel()
+                    conn.commit()
+                    continue
+                _apply_message(conn, chat_id, r["targets"], msg, model, tot, usage)
+                conn.commit()
+                if on_day:
+                    on_day(r["custom_id"][len(ID_PREFIX):], tot)
+    finally:
+        for r in reqs:            # giornate mai partite (fermate da un errore o da Ctrl-C)
+            tot["retry"] += _requeue(conn, chat_id, list(r["targets"].values()))
+        tot["failed"] += tot["rejected"]
+        cost = cost_usd(model, usage)
+        conn.execute("UPDATE review_batches SET ended_at = ?, input_tokens = ?, output_tokens = ?, cost_usd = ?, "
+                     "outcome = ? WHERE id = ?",
+                     (D.now_iso(), usage["in"] + usage["cache_w"] + usage["cache_r"], usage["out"], cost or 0.0,
+                      _outcome(tot), rid))
+        conn.commit()
+    log.info("Revisione: finita — %s, costo %s", _outcome(tot), f"{cost:.2f} $" if cost is not None else "non stimato")
+    if fatal is not None and not tot["done"]:
+        raise _api_error(fatal) from fatal
+    return {"ended": True, "id": rid, "model": model, "cost": cost, "usage": usage, "days": len(reqs), **tot}
+
+
 def _set_failed(conn, chat_id: int, ids: list, why: str) -> int:
     return sum(conn.execute("UPDATE messages SET review_status = 'failed', review_error = ? "
                             "WHERE chat_id = ? AND id = ? AND review_status = 'queued'",
@@ -521,8 +621,7 @@ def apply_results(conn, batch_id: str, results) -> dict:
             return {"ended": True, "already": True}
         chat_id = _chat_id(conn)
         targets = json.loads(row["targets"])
-        tot = {"done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0, "stale": 0, "redone": 0,
-               "rejected": 0, "omitted": 0, "failed": 0, "retry": 0}
+        tot = _totals()
         usage = {"in": 0, "out": 0, "cache_w": 0, "cache_r": 0}
         seen = set()
         for res in results:
@@ -533,17 +632,7 @@ def apply_results(conn, batch_id: str, results) -> dict:
             ids = list(nmap.values())
             kind = res.result.type
             if kind == "succeeded":
-                msg = res.result.message
-                _add_usage(usage, msg.usage)
-                if msg.stop_reason == "refusal":
-                    tot["failed"] += _set_failed(conn, chat_id, ids, "Claude non ha voluto rivedere questo giorno")
-                elif msg.stop_reason == "max_tokens":
-                    tot["failed"] += _set_failed(conn, chat_id, ids, "La risposta di Claude è stata troncata")
-                elif (data := _parse(msg)) is None:
-                    tot["failed"] += _set_failed(conn, chat_id, ids, "Risposta di Claude illeggibile")
-                else:
-                    for k, v in apply_day(conn, chat_id, nmap, data, row["model"]).items():
-                        tot[k] += v
+                _apply_message(conn, chat_id, nmap, res.result.message, row["model"], tot, usage)
             elif kind == "errored":
                 inner = getattr(getattr(res.result, "error", None), "error", None)
                 if "invalid_request" in str(getattr(inner, "type", "") or ""):
@@ -557,10 +646,8 @@ def apply_results(conn, batch_id: str, results) -> dict:
             if cid not in seen:
                 tot["retry"] += _requeue(conn, chat_id, list(nmap.values()))
         tot["failed"] += tot["rejected"]        # testo troppo diverso dal vocale: anche questi non riusciti
-        cost = cost_usd(row["model"], usage)
-        outcome = (f"{tot['done']} rivisti ({tot['changed']} con correzioni: {tot['fixes']} correzioni, "
-                   f"{tot['doubts']} dubbi)" + (f", {tot['failed']} non riusciti" if tot["failed"] else "")
-                   + (f", {tot['retry']} da rimandare" if tot["retry"] else ""))
+        cost = cost_usd(row["model"], usage, batch=True)
+        outcome = _outcome(tot)
         conn.execute("UPDATE review_batches SET ended_at = ?, input_tokens = ?, output_tokens = ?, cost_usd = ?, "
                      "outcome = ? WHERE id = ?",
                      (D.now_iso(), usage["in"] + usage["cache_w"] + usage["cache_r"], usage["out"], cost or 0.0,

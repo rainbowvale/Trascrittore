@@ -334,7 +334,9 @@ def do_review(conn, cfg: dict) -> bool:
         if R.configured(cfg) and R.in_flight(conn) is None:
             days = R.pending_days(conn, cfg, first=cfg["review"].get("since") or None)
             if days:
-                R.submit(conn, cfg, days, client=client)
+                res = R.review_now(conn, cfg, days, client=client)
+                if res and (res["done"] or res["failed"]):
+                    mark_dirty(conn)
     except R.ReviewError as exc:
         log.error("%s", exc)
         D.meta_set(conn, "review_error", str(exc))
@@ -580,16 +582,26 @@ def cmd_review(args) -> int:
               f"costo stimato {_usd(est['cost'])}" + ("" if est["measured"] else " (stima di massima)") + ".")
         if args.estimate:
             return 0
+        print("Mandati a Claude: ogni giornata torna in un minuto o due.", flush=True)
+
+        def progress(day, tot) -> None:
+            print(f"  ✔ {day}  (finora {tot['done']} vocali rivisti)", flush=True)
+
         with run_lock():
-            sent = R.submit(conn, cfg, days, model=args.model)
-        if not sent:
-            print("Niente da rivedere.")
-            return 0
-        print("✔ Mandati a Claude. I risultati arrivano di solito in pochi minuti (al massimo in 24 ore) "
-              "e si applicano al prossimo giro automatico.")
-        if args.wait:
-            return _review_collect(R, conn, cfg, True)
-        print("Per aspettarli qui: ./trascrittore review --wait")
+            res = R.review_now(conn, cfg, days, model=args.model, on_day=progress)
+            if not res:
+                print("Niente da rivedere.")
+                return 0
+            t_in, t_out = (f"{res['usage'][k]:,}".replace(",", ".") for k in ("in", "out"))
+            print(f"✔ Revisione finita: {res['done']} vocali rivisti, {res['changed']} con il testo sistemato "
+                  f"({res['fixes']} correzioni, {res['doubts']} dubbi). Costo: {_usd(res['cost'])} "
+                  f"({t_in} token in entrata, {t_out} in uscita).")
+            if res["failed"]:
+                print(f"  {res['failed']} vocali non riusciti: «./trascrittore retry» li rimette in coda.")
+            if res["retry"]:
+                print(f"  {res['retry']} vocali da rimandare: tornano da rivedere.")
+            mark_dirty(conn)
+            do_publish(conn, cfg)
         return 0
     except R.ReviewError as exc:
         print(f"✖ {exc}")
@@ -891,7 +903,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--to", dest="last", type=_day_arg, help="fino al giorno (AAAA-MM-GG)")
     p.add_argument("--all", action="store_true", help="tutti i giorni ancora da rivedere")
     p.add_argument("--estimate", action="store_true", help="solo la stima dei costi, senza mandare niente")
-    p.add_argument("--wait", action="store_true", help="aspetta i risultati, li applica e aggiorna la web-app")
+    p.add_argument("--wait", action="store_true", help="aspetta il lotto in blocco rimasto in corso (fino alla v0.6)")
     p.add_argument("--model", help="modello diverso da review.model (es. claude-haiku-5-5)")
     p.add_argument("--cancel", action="store_true", help="ferma la revisione in corso")
     p.add_argument("--check", action="store_true", help="verifica gratis l'accesso a Claude")

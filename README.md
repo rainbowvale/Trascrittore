@@ -46,7 +46,7 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
    creati dalla comunità Amara.org»).
 3. **Revisione (facoltativa).** Claude rilegge le trascrizioni dei giorni già chiusi e le
    rende scorrevoli: frasi, punteggiatura e parole capite male, senza riassumere né
-   riscrivere. I risultati arrivano entro qualche ora e li raccoglie il giro successivo.
+   riscrivere. Ogni giornata torna in un minuto o due, nello stesso giro.
 4. **Pubblicazione.** Dall'archivio si crea una copia di sola lettura con l'indice di
    ricerca e la si carica sul server, al posto della precedente. Durante una
    trascrizione lunga, come la prima, la copia si aggiorna ogni 20 minuti.
@@ -167,13 +167,14 @@ parole di chi parla. I pezzi che non si capiscono restano com'erano e sono segna
   «Mostra il testo di Whisper» fa vedere l'originale.
 - La ricerca trova sia il testo rivisto sia quello di Whisper. Gli export usano il testo
   rivisto, con «(?)» dopo i punti incerti.
-- Le richieste passano dalla Batch API di Anthropic, che costa la metà. I risultati di
-  solito arrivano entro un'ora (al massimo in 24) e il giro successivo li raccoglie da solo.
+- Le richieste partono subito, una per giornata e quattro alla volta, e ogni giornata
+  torna in un minuto o due. Si paga il prezzo pieno: la Batch API di Anthropic costerebbe la
+  metà, ma può metterci ore (fino alla v0.6 si usava quella).
 - Ad Anthropic va solo il testo: i messaggi del giorno e gli ultimi 12 prima di quel
   giorno, con i nomi di chi scrive. Mai l'audio. Anthropic non usa i dati mandati tramite
   API per addestrare i modelli.
-- Costi indicativi con `claude-opus-5-5`: circa 1,50 $ per un mese di vocali, circa 30 $
-  per tutti i circa 4.000 vocali da aprile 2025, poi pochi centesimi al giorno. Claude
+- Costi indicativi con `claude-opus-5-5`: circa 3 $ per un mese di vocali, circa 60 $
+  per tutti i circa 4.000 vocali da aprile 2025, poi una decina di centesimi al giorno. Claude
   riscrive ogni vocale per intero, quindi la risposta pesa più della lettura.
   `./trascrittore review` mostra la stima aggiornata, che dopo il primo invio usa i
   consumi misurati.
@@ -234,7 +235,7 @@ Poi `./trascrittore review --check` verifica l'accesso senza spendere niente.
 | Comando | Cosa fa |
 |---|---|
 | `./trascrittore review` | riepilogo e stima dei costi di tutti i giorni da rivedere |
-| `./trascrittore review --month 2025-04 --wait` | manda un mese, aspetta i risultati e aggiorna la web-app |
+| `./trascrittore review --month 2025-04` | rivede un mese adesso e aggiorna la web-app |
 | `./trascrittore review --from AAAA-MM-GG --to AAAA-MM-GG` | manda un periodo |
 | `./trascrittore review --all` | manda tutti i giorni ancora da rivedere |
 | `./trascrittore review --estimate --all` | solo la stima, senza mandare niente (va con ogni scelta dei giorni) |
@@ -244,8 +245,8 @@ Poi `./trascrittore review --check` verifica l'accesso senza spendere niente.
 | `./trascrittore review --export --redo --all` | come sopra, più i vocali rivisti con le regole di prima (fino alla v0.5), da rifare |
 | `./trascrittore review --import` | applica le risposte scritte da Claude Code e aggiorna la web-app |
 
-Senza `--wait` i risultati li raccoglie il giro automatico successivo, oppure un nuovo
-`./trascrittore review`. Si rivedono solo i giorni chiusi, mai quello in corso. Se un
+Il comando aspetta le risposte, giornata per giornata, e alla fine aggiorna la web-app. Si
+rivedono solo i giorni chiusi, mai quello in corso. Se un
 vocale viene ritrascritto, la sua revisione si azzera e torna da fare.
 
 **Revisione automatica.** Si accende dalla pagina Impostazioni, oppure con

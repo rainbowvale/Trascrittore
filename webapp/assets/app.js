@@ -687,7 +687,7 @@
     return `<section class="card set" aria-labelledby="set-model"><h2 id="set-model">Modello</h2>
       <div class="opts" role="radiogroup" aria-labelledby="set-model">${opts}</div>
       ${cost && Object.values(cost).some((v) => v > 0)
-    ? '<p class="set-note">Costi stimati sui vocali degli ultimi 30 giorni, con l\'invio in blocco a metà prezzo.</p>' : ''}
+    ? '<p class="set-note">Costi stimati sui vocali degli ultimi 30 giorni, con le richieste immediate a prezzo pieno.</p>' : ''}
       ${flash('model')}</section>`;
   }
 
