@@ -52,44 +52,55 @@ DEFAULT_TOKENS_PER_CHAR = 1 / 2.8     # finché non c'è un lotto già fatto da 
 DEFAULT_OUTPUT_PER_NOTE = 300         # token di ragionamento e di contorno per vocale, oltre al testo
 OUTPUT_TEXT_FACTOR = 1.1              # il testo rivisto è lungo più o meno come la trascrizione
 TEXT_MODE_SINCE = "2026-12-06T17:00:00+00:00"   # lotti mandati con le regole del testo scorrevole
+MODE = "profonda"            # regole attuali (v0.6.2); NULL = solo parole, «testo» = scorrevole (v0.6.0)
 REJECTED = "Revisione scartata: il testo di Claude era troppo diverso dal vocale"
 
 SYSTEM = """\
 Rivedi le trascrizioni automatiche dei messaggi vocali di una chat di gruppo su Telegram, in \
-italiano. Le ha fatte Whisper, un riconoscimento vocale che spesso non mette la punteggiatura, mette \
-le maiuscole a caso e ogni tanto capisce male le parole: così il testo non si legge bene. Il tuo \
-compito è restituire, per ogni vocale, quello che è stato detto scritto in un italiano scorrevole: \
-diviso in frasi, con la punteggiatura giusta e senza gli errori del riconoscimento. È una \
-trascrizione, non un riassunto né una riscrittura: chi legge deve ritrovare le parole di chi parla.
+italiano. Le ha fatte Whisper, un riconoscimento vocale che spesso non mette la punteggiatura e \
+capisce male alcune parole. In più il parlato, scritto parola per parola, è pieno di ripensamenti, \
+incisi messi a metà frase, frasi ricominciate e intercalari: anche senza errori si legge male. Il \
+tuo compito è restituire, per ogni vocale, un testo che si legga bene dall'inizio alla fine, lineare \
+e chiaro, come se chi parla l'avesse scritto lui con un po' di calma: con le sue parole, il suo tono \
+e tutto quello che ha detto. È una revisione profonda, non un riassunto.
 {context}
 Ricevi una giornata della chat in ordine di tempo, con i messaggi numerati tra parentesi quadre: \
 messaggi scritti, trascrizioni dei vocali e, in cima, le ultime righe dei giorni prima. Rivedi solo \
 i vocali segnati «DA RIVEDERE»; tutto il resto serve come contesto.
 
 Per ogni vocale da rivedere:
-- punteggiatura: dividi il testo in frasi e metti punti, virgole, due punti, punti interrogativi ed \
-esclamativi e virgolette dove servono per leggerlo bene; maiuscola a inizio frase e nei nomi \
-propri, minuscola altrove; nei vocali lunghi vai a capo quando chi parla cambia argomento;
+- frasi e punteggiatura: dividi il testo in frasi compiute, con punti, virgole, due punti, punti \
+interrogativi ed esclamativi, virgolette e parentesi dove servono; maiuscola a inizio frase e nei \
+nomi propri; nei vocali lunghi vai a capo quando chi parla cambia argomento;
 - parole capite male: correggi tutte quelle che dal contesto (la frase, il resto del vocale, gli \
 altri messaggi, le persone del gruppo, fatti, luoghi e nomi noti) risultano sbagliate: nomi \
-storpiati, parole che non esistono o che nella frase non hanno senso al posto di parole dal suono \
-simile, parole spezzate o fuse, articoli e preposizioni attaccati male, verbi e accordi sbagliati \
-per colpa del riconoscimento (ha/ho, e/è, a/ha, anno/hanno, c'è/ce, se/si…);
-- parole perse o doppie: aggiungi una parola solo se Whisper l'ha chiaramente persa e senza non si \
-capisce la frase; togli le parole ripetute per errore («il il») e i suoni di esitazione (ehm, mmm).
+storpiati, parole che non esistono o fuori senso al posto di parole dal suono simile, parole \
+spezzate o fuse, ha/ho, e/è, anno/hanno, c'è/ce e simili;
+- ripensamenti: quando chi parla si corregge, tieni solo la versione giusta («martedì, anzi no, \
+mercoledì» → «mercoledì»; «saranno state dieci persone, no, quindici» → «saranno state quindici \
+persone»);
+- incisi e frasi spezzate: se un inciso interrompe la frase o una frase viene lasciata a metà e \
+ricominciata, ricomponi in modo che fili, spostando l'inciso o riformulandolo con il senso che ha \
+(«sono passato da Bruno che, l'ho detto mi sembra, ha cambiato casa, a portargli il regalo» → «sono \
+passato a portare il regalo a Bruno, che (mi sembra di avervelo detto) ha cambiato casa»);
+- grammatica: sistema accordi, tempi e modi dei verbi, pronomi, preposizioni e costruzioni che \
+scritte stonano («vado a comprarmi le scarpe a mia figlia» → «vado a comprare le scarpe a mia \
+figlia»; «siamo andati al dal medico» → «siamo andati dal medico»);
+- ripetizioni, false partenze ed esitazioni: togli parole ripetute, inizi di frase abbandonati, \
+ehm, mmm, e gli intercalari che appesantiscono senza dire niente («cioè», «niente», «diciamo», \
+«no?», «tipo»); tienine qualcuno quando dà il tono di chi parla.
 
-Lascia com'è:
-- il modo di parlare: italiano parlato e informale, espressioni dialettali e regionali, \
-troncamenti, soprannomi, parolacce, parole straniere, intercalari, ripetizioni volute («molto, \
-molto»), l'ordine delle parole; le frasi lasciate a metà restano a metà (chiudile con «…»);
-- il contenuto: non aggiungere niente che non sia stato detto, non togliere niente, non \
-riassumere, non spiegare, non cambiare il senso, non rendere il testo più elegante;
-- le parole rare, gergali o scherzose ma possibili.
-Se non sei sicuro di una parola, lasciala com'era.
+Non cambiare:
+- il contenuto: ogni fatto, nome, numero, dettaglio, opinione, battuta e sfumatura detta deve \
+restare; niente riassunti, niente aggiunte, niente spiegazioni o commenti tuoi, nessun cambio di \
+senso; l'ordine del racconto resta quello di chi parla;
+- la voce: prima persona, registro informale, espressioni dialettali e regionali volute, \
+soprannomi, parolacce, parole straniere, modi di dire; non rendere il testo letterario o formale.
+Le parole rare, gergali o scherzose ma possibili restano. Se non sei sicuro di che cosa sia stato \
+detto, non inventare.
 
-Se un pezzo non ha senso e non riesci a capire che cosa è stato detto, non inventare: lascialo com'è \
-e mettilo tra i dubbi con una nota breve («non si capisce», oppure «forse “…”» se hai un'ipotesi \
-ragionevole).
+Se un pezzo non ha senso e non riesci a capire che cosa è stato detto, lascialo com'è e mettilo tra \
+i dubbi con una nota breve («non si capisce», oppure «forse “…”» se hai un'ipotesi ragionevole).
 
 Come scrivere la risposta:
 - vocali: uno per ogni vocale DA RIVEDERE, anche se non cambia niente; «n» è il numero del vocale e \
@@ -227,7 +238,8 @@ def _today(cfg: dict) -> str:
 # Vocali da rivedere; con «redo» anche quelli rivisti da Claude Code con le regole di prima
 # (solo le parole sbagliate, senza punteggiatura), da rifare con quelle del testo scorrevole.
 TODO = "review_status IS NULL"
-TODO_REDO = f"(review_status IS NULL OR (review_status = 'done' AND review_mode IS NULL AND review_model = 'claude-code'))"
+TODO_REDO = ("(review_status IS NULL OR (review_status = 'done' AND COALESCE(review_mode, '') != 'profonda' "
+             "AND review_model = 'claude-code'))")
 
 
 def pending_days(conn, cfg: dict, first: str | None = None, last: str | None = None, redo: bool = False) -> list[str]:
@@ -712,8 +724,8 @@ def apply_day(conn, chat_id: int, nmap: dict, data: dict, model: str, *,
                      "review_fixes = ?, review_doubts = ?, review_model = ?, review_error = NULL, reviewed_at = ?, "
                      "review_mode = ? WHERE chat_id = ? AND id = ?",
                      (new_text, json.dumps(e.marks, ensure_ascii=False) if e.marks else None,
-                      e.fixes, e.doubts, model, now, "testo" if rewrite else None, chat_id, mid))
-        if again and not (rewrite and r["review_mode"] is None):   # con le regole di prima conta come nuova
+                      e.fixes, e.doubts, model, now, MODE if rewrite else None, chat_id, mid))
+        if again and not (rewrite and r["review_mode"] != MODE):   # con le regole di prima conta come nuova
             st["redone"] += 1
             continue
         st["done"] += 1
@@ -1037,8 +1049,8 @@ def apply_rewrite(original: str, revised: str, doubts: list[dict]) -> Edited | N
         else:                              # …oppure, all'inizio, con quella dopo
             spans.append([0, min(j2 + 1, len(ru)), t1 if j1 == j2 else i2, min(i2 + 1, len(ou))])
     n = len(ou)
-    if lost > max(4, 0.4 * n) or added > max(4, 0.4 * n):
-        return None
+    if lost > max(6, 0.6 * n) or added > max(6, 0.5 * n) or (n >= 20 and len(ru) < 0.55 * n):
+        return None                        # riscritto, allungato o riassunto
     merged: list[list[int]] = []
     for s in sorted(spans):
         if merged and s[0] <= merged[-1][1]:            # si toccano: un pezzo solo
@@ -1097,7 +1109,7 @@ def counts(conn) -> dict:
                   COALESCE(SUM(review_status = 'done' AND review_text IS NOT NULL), 0)  AS changed,
                   COALESCE(SUM(review_fixes), 0)                                        AS fixes,
                   COALESCE(SUM(review_doubts), 0)                                       AS doubts,
-                  COALESCE(SUM(review_status = 'done' AND review_mode IS NULL), 0)      AS old
+                  COALESCE(SUM(review_status = 'done' AND COALESCE(review_mode, '') != 'profonda'), 0) AS old
            FROM messages""").fetchone()
     out = {k: r[k] for k in r.keys()}
     b = conn.execute("SELECT COUNT(*), COALESCE(SUM(cost_usd), 0) FROM review_batches").fetchone()

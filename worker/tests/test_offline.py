@@ -290,6 +290,13 @@ def test_review_rewrite():
                            "Nel pomeriggio ho fatto una commissione e sono rientrato.", []) is None
     assert R.apply_rewrite("va bene ci vediamo dopo",
                            "Va bene, ci vediamo dopo. Portate le carte, il dolce e le bibite per stasera.", []) is None
+    long = ("allora vi racconto che ieri sono andata al mercato con Bruno abbiamo comprato le arance e poi "
+            "siamo passati dal fornaio dove c'era una fila lunghissima e alla fine siamo tornati a casa tardi")
+    assert R.apply_rewrite(long, "Ieri io e Bruno siamo andati al mercato e dal fornaio.", []) is None   # riassunto
+    e = R.apply_rewrite("martedì anzi no mercoledì siamo andati al dal medico con Carla",
+                        "Mercoledì siamo andati dal medico con Carla.", [])
+    assert e is not None and e.text == "Mercoledì siamo andati dal medico con Carla."
+    assert {"t": "Mercoledì", "o": "martedì anzi no mercoledì"} in e.marks              # ripensamento tolto
     assert R.apply_rewrite("ci vediamo domani", "", []) is None
     assert R.apply_rewrite("ehm", "", []).marks is None
 
@@ -431,7 +438,7 @@ def test_review_flow():
     assert (res["done"], res["changed"], res["rejected"], res["failed"]) == (1, 1, 1, 1)
     row = conn.execute("SELECT * FROM messages WHERE id = 32").fetchone()
     assert (row["review_text"], row["review_mode"], json.loads(row["review_marks"])) == \
-        ("Nuovo testo.", "testo", ["Nuovo testo."])
+        ("Nuovo testo.", R.MODE, ["Nuovo testo."])
     row = conn.execute("SELECT * FROM messages WHERE id = 35").fetchone()
     assert (row["review_status"], row["review_error"]) == ("failed", R.REJECTED)
 
@@ -462,7 +469,7 @@ def test_review_flow():
     assert seen == ["2025-05-01"] and (res["done"], res["fixes"], res["retry"]) == (1, 1, 1)
     assert abs(res["cost"] - (2000 * 4.0 + 500 * 20.0) / 1e6) < 1e-12          # prezzo pieno
     row = conn.execute("SELECT review_status, review_text, review_mode FROM messages WHERE id = 32").fetchone()
-    assert tuple(row) == ("done", "Ok, ci vediamo ad Assisi.", "testo")
+    assert tuple(row) == ("done", "Ok, ci vediamo ad Assisi.", R.MODE)
     assert conn.execute("SELECT review_status FROM messages WHERE id = 35").fetchone()[0] is None   # da rifare
     assert R.in_flight(conn) is None and R.pending_days(conn, cfg) == ["2025-05-03"]
 
@@ -559,7 +566,7 @@ def test_review_claude_code():
     assert (r["done"], r["redone"], r["fixes"], r["rejected"]) == (1, 0, 1, 1)
     row = conn.execute("SELECT * FROM messages WHERE id = 42").fetchone()
     assert (row["review_text"], row["review_mode"], row["review_model"]) == \
-        ("Ci vediamo ad Assisi alle sette.", "testo", "claude-code")
+        ("Ci vediamo ad Assisi alle sette.", R.MODE, "claude-code")
     assert {"t": "ad Assisi", "o": "a Sisi"} in json.loads(row["review_marks"])
     row = conn.execute("SELECT review_status, review_error FROM messages WHERE id = 43").fetchone()
     assert tuple(row) == ("failed", R.REJECTED)

@@ -488,8 +488,8 @@ def cmd_status(args) -> int:
             line += f" · {rc['fixes']} correzioni · {rc['doubts']} dubbi"
         print(line + f" · spesa finora {_usd(rc['cost_usd'])}")
         if rc["old"]:
-            print(f"                  {rc['old']} rivisti con le regole di prima (solo le parole sbagliate, "
-                  "senza punteggiatura): si rifanno con «review --export --redo»")
+            print(f"                  {rc['old']} rivisti con regole di prima, meno profonde: "
+                  "si rifanno con «review --export --redo»")
         row = R.in_flight(conn)
         if row:
             sent = datetime.fromisoformat(row["created_at"]).astimezone(tz).strftime("%d/%m/%Y %H:%M")
