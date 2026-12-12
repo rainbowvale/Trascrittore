@@ -1021,6 +1021,29 @@ def _silent(keys: list[str], i1: int, i2: int) -> bool:
     return all(one(p) for p in range(i1, i2))
 
 
+def _loops(keys: list[str]) -> set[int]:
+    """Le parole ripetute in giro da Whisper («grazie grazie grazie…», una frase detta dieci volte di
+    fila): le posizioni delle copie dopo la prima. Tolte non contano come testo perso, né si segnano."""
+    out: set[int] = set()
+    i, n = 0, len(keys)
+    while i < n:
+        best_m, best_r = 0, 0
+        for m in range(1, 13):
+            if i + 3 * m > n:
+                break
+            r = 1
+            while keys[i + r * m:i + (r + 1) * m] == keys[i:i + m]:
+                r += 1
+            if r >= (4 if m == 1 else 3) and m * (r - 1) > best_m * (best_r - 1):
+                best_m, best_r = m, r
+        if best_m:
+            out.update(range(i + best_m, i + best_m * best_r))
+            i += best_m * best_r
+        else:
+            i += 1
+    return out
+
+
 def apply_rewrite(original: str, revised: str, doubts: list[dict]) -> Edited | None:
     """Il testo rivisto da Claude con le parole cambiate rispetto a Whisper segnate.
 
@@ -1031,6 +1054,7 @@ def apply_rewrite(original: str, revised: str, doubts: list[dict]) -> Edited | N
     ok, rk = [u.key for u in ou], [u.key for u in ru]
     if not ru:
         return Edited(original, None, 0, 0, len(doubts)) if all(_FILLER.fullmatch(k) for k in ok) else None
+    loops = _loops(ok)                   # le ripetizioni in giro di Whisper
     spans: list[list[int]] = []          # [r1, r2, o1, o2]: parole r1..r2 del testo nuovo al posto di o1..o2
     lost = added = 0
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ok, rk, autojunk=False).get_opcodes():
@@ -1041,9 +1065,9 @@ def apply_rewrite(original: str, revised: str, doubts: list[dict]) -> Edited | N
             t1 += 1
         while t2 > t1 and _FILLER.fullmatch(ok[t2 - 1]):
             t2 -= 1
-        if j1 == j2 and (t1 == t2 or _silent(ok, i1, i2)):
+        if j1 == j2 and (t1 == t2 or _silent(ok, i1, i2) or all(p in loops for p in range(t1, t2))):
             continue
-        lost += t2 - t1
+        lost += sum(1 for p in range(t1, t2) if p not in loops)
         added += j2 - j1
         if j1 < j2 and t1 < t2:            # parole cambiate
             spans.append([j1, j2, t1, t2])
@@ -1051,7 +1075,7 @@ def apply_rewrite(original: str, revised: str, doubts: list[dict]) -> Edited | N
             spans.append([j1 - 1, j2, i1 - 1, t2 if j1 == j2 else i1])
         else:                              # …oppure, all'inizio, con quella dopo
             spans.append([0, min(j2 + 1, len(ru)), t1 if j1 == j2 else i2, min(i2 + 1, len(ou))])
-    n = len(ou)
+    n = len(ou) - len(loops)
     if lost > max(6, 0.6 * n) or added > max(6, 0.5 * n) or (n >= 20 and len(ru) < 0.55 * n):
         return None                        # riscritto, allungato o riassunto
     merged: list[list[int]] = []

@@ -299,6 +299,15 @@ def test_review_rewrite():
     assert {"t": "Mercoledì", "o": "martedì anzi no mercoledì"} in e.marks              # ripensamento tolto
     assert R.apply_rewrite("ci vediamo domani", "", []) is None
     assert R.apply_rewrite("ehm", "", []).marks is None
+    # Whisper che gira a vuoto: le ripetizioni tolte non contano come testo perso e non si segnano
+    loop = "ciao Anna ci vediamo stasera " + "sottotitoli a cura di Bruno " * 30
+    e = R.apply_rewrite(loop, "Ciao Anna, ci vediamo stasera. Sottotitoli a cura di Bruno.", [])
+    assert e is not None and e.fixes == 0 and e.marks == [e.text]
+    e = R.apply_rewrite("grazie " * 80, "Grazie.", [])
+    assert e is not None and e.marks == [e.text]
+    assert R.apply_rewrite("sì sì sì sì sì va bene allora ci vediamo domani a pranzo da Carla e poi andiamo "
+                           "tutti insieme al cinema a vedere quel film nuovo",
+                           "Sì, va bene.", []) is None                   # le ripetizioni non salvano un riassunto
 
 
 def test_review_flow():
