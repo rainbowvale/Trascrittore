@@ -93,7 +93,10 @@ ehm, mmm, e gli intercalari che appesantiscono senza dire niente («cioè», «n
 Non cambiare:
 - il contenuto: ogni fatto, nome, numero, dettaglio, opinione, battuta e sfumatura detta deve \
 restare; niente riassunti, niente aggiunte, niente spiegazioni o commenti tuoi, nessun cambio di \
-senso; l'ordine del racconto resta quello di chi parla;
+senso; l'ordine del racconto resta quello di chi parla; numeri, prezzi, date e cifre restano come \
+li ha detti, anche se ti sembra che si sia confuso (correggi solo quelli capiti male dal \
+riconoscimento; se pensi che si sia sbagliato chi parla, lascia quello che ha detto e segnalalo tra i \
+dubbi);
 - la voce: prima persona, registro informale, espressioni dialettali e regionali volute, \
 soprannomi, parolacce, parole straniere, modi di dire; non rendere il testo letterario o formale.
 Le parole rare, gergali o scherzose ma possibili restano. Se non sei sicuro di che cosa sia stato \
