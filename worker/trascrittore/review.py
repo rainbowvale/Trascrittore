@@ -49,6 +49,15 @@ PRICES = {
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
     "claude-fable-5-2": (8.00, 40.00, 0.20),
     "claude-mythos-5-2": (8.00, 40.00, 0.20),
+    # versioni precedenti (lettura dalla cache: un decimo dell'input)
+    "claude-fable-5-1": (10.00, 50.00, 1.00),
+    "claude-fable-5": (10.00, 50.00, 1.00),
+    "claude-opus-5": (5.00, 25.00, 0.50),
+    "claude-opus-4-8": (5.00, 25.00, 0.50),
+    "claude-opus-4-7": (5.00, 25.00, 0.50),
+    "claude-opus-4-6": (5.00, 25.00, 0.50),
+    "claude-sonnet-5": (2.00, 10.00, 0.20),
+    "claude-sonnet-4-6": (3.00, 15.00, 0.30),
 }
 FAMILIES = ("fable", "mythos", "opus", "sonnet", "haiku")
 MODEL_RE = re.compile(r"claude-[a-z0-9][a-z0-9.\-]{1,62}")
@@ -207,6 +216,14 @@ def check_access(cfg: dict, client=None) -> str:
     return getattr(info, "display_name", None) or cfg["review"]["model"]
 
 
+def _usable(m) -> bool:
+    """La revisione manda sempre l'effort e chiede una risposta JSON con schema: un modello che
+    dichiara di non supportarli (per esempio Haiku 4.5) risponderebbe con un errore."""
+    caps = getattr(m, "capabilities", None)
+    return all(getattr(getattr(caps, k, None), "supported", True) is not False
+               for k in ("effort", "structured_outputs"))
+
+
 def list_models(cfg: dict, client=None) -> list[dict]:
     """I modelli Claude che questo account può usare, dal più nuovo (gratis: Models API).
     Così nelle Impostazioni compaiono anche quelli usciti dopo questa versione."""
@@ -216,7 +233,7 @@ def list_models(cfg: dict, client=None) -> list[dict]:
     try:
         for m in client.models.list(limit=100, lifecycle=["active"]):   # niente ritirati
             mid = getattr(m, "id", "") or ""
-            if not MODEL_RE.fullmatch(mid):
+            if not MODEL_RE.fullmatch(mid) or not _usable(m):
                 continue
             created = getattr(m, "created_at", None)
             out.append({"id": mid, "name": getattr(m, "display_name", None) or mid,

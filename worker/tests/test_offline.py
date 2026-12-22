@@ -599,15 +599,18 @@ def test_review_models():
     assert R.price_for("claude-opus-5-6") == R.PRICES["claude-opus-5-6"]
     assert R.price_for("claude-opus-7-1") == R.PRICES["claude-opus-5-6"]
     assert R.price_for("claude-sonnet-9") == R.PRICES["claude-sonnet-5-6"]
+    assert R.price_for("claude-opus-4-8")[0] > R.price_for("claude-opus-5-6")[0]
     assert R.price_for("claude-nuovo-1") is None and R.cost_usd("claude-nuovo-1", {"in": 1}) is None
 
-    def m(i, name, day):
-        return NS(id=i, display_name=name, created_at=datetime(2026, 12, day, tzinfo=timezone.utc))
+    def m(i, name, day, effort=True):
+        return NS(id=i, display_name=name, created_at=datetime(2026, 12, day, tzinfo=timezone.utc),
+                  capabilities=NS(effort=NS(supported=effort), structured_outputs=NS(supported=True)))
 
     class Models:
         def list(self, **kw):
             assert kw.get("lifecycle") == ["active"]
             return iter([m("claude-opus-5-5", "Claude Opus 5.5", 1), m("claude-opus-7", "Claude Opus 7", 20),
+                         m("claude-haiku-4-5", "Claude Haiku 4.5", 3, effort=False),   # darebbe errore
                          m("qualcos-altro", "x", 5)])
 
     got = R.list_models({}, client=NS(models=Models()))

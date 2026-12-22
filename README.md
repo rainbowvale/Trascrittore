@@ -191,7 +191,8 @@ alto a destra):
 - **Modello.** L'elenco non è fisso: il Mac lo legge dall'account Anthropic (Models API,
   gratis) una volta al giorno, insieme alla prova della chiave, così i modelli nuovi
   compaiono da soli. In vista c'è il più recente di ogni famiglia (Opus consigliato, Sonnet,
-  Haiku, Fable); le versioni precedenti sono sotto «Altri modelli». Accanto a ognuno c'è il
+  Haiku, Fable); le versioni precedenti sono sotto «Altri modelli». Restano fuori i
+  modelli che non accettano l'effort (Haiku 4.5): la revisione lo manda sempre. Accanto a ognuno c'è il
   costo stimato al mese, calcolato sui vocali degli ultimi 30 giorni; per un modello non
   ancora in listino si usa il prezzo del più recente della stessa famiglia.
 - **Ragionamento (effort).** Basso, medio o alto. Per questo lavoro il consigliato è
