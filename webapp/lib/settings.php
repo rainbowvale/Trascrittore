@@ -10,7 +10,10 @@ declare(strict_types=1);
 
 const TR_SETTINGS_FILE = __DIR__ . '/../var/settings.json';
 const TR_CHECK_FILE = __DIR__ . '/../var/review_check.json';
-const TR_REVIEW_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'];
+// Finché il Mac non ha letto dall'API i modelli dell'account (a ogni prova della chiave), questi.
+const TR_REVIEW_MODELS = ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2',
+                          'claude-opus-5-5', 'claude-sonnet-5-5'];
+const TR_MODEL_RE = '/^claude-[a-z0-9][a-z0-9.\\-]{1,62}$/';
 const TR_REVIEW_EFFORTS = ['low', 'medium', 'high'];
 const TR_DEFAULT_MODEL = 'claude-opus-5-5';
 const TR_DEFAULT_EFFORT = 'medium';
@@ -27,11 +30,30 @@ function tr_key_fp(string $key): string {
 }
 
 /** Le impostazioni per il browser: della chiave solo se c'è e le ultime quattro cifre. */
+/** I modelli dell'account letti dall'API dal Mac: [{id, name, created_at}], dal più nuovo. */
+function tr_models(): array {
+    $c = json_decode((string) @file_get_contents(TR_CHECK_FILE), true);
+    $out = [];
+    foreach ((is_array($c) && is_array($c['models'] ?? null)) ? $c['models'] : [] as $m) {
+        $id = is_array($m) ? (string) ($m['id'] ?? '') : '';
+        if (!preg_match(TR_MODEL_RE, $id)) continue;
+        $out[] = ['id' => $id, 'name' => mb_substr((string) ($m['name'] ?? $id), 0, 80),
+                  'created_at' => (string) ($m['created_at'] ?? '')];
+    }
+    return $out;
+}
+
+function tr_model_ids(): array {
+    $ids = array_column(tr_models(), 'id');
+    return $ids ?: TR_REVIEW_MODELS;
+}
+
 function tr_settings_public(): array {
     $r = tr_settings_read()['review'] ?? [];
     $r = is_array($r) ? $r : [];
     $key = is_string($r['api_key'] ?? null) ? $r['api_key'] : '';
-    $model = in_array($r['model'] ?? null, TR_REVIEW_MODELS, true) ? $r['model'] : TR_DEFAULT_MODEL;
+    $saved = $r['model'] ?? null;
+    $model = is_string($saved) && preg_match(TR_MODEL_RE, $saved) ? $saved : TR_DEFAULT_MODEL;
     $check = null;
     $c = json_decode((string) @file_get_contents(TR_CHECK_FILE), true);
     if ($key !== '' && is_array($c) && hash_equals(tr_key_fp($key), (string) ($c['key_fp'] ?? ''))) {
@@ -52,6 +74,7 @@ function tr_settings_public(): array {
         'since'      => is_string($r['since'] ?? null) ? $r['since'] : '',
         'updated_at' => is_string($r['updated_at'] ?? null) ? $r['updated_at'] : '',
         'check'      => $check,
+        'models'     => tr_models(),
     ];
 }
 
@@ -77,7 +100,7 @@ function tr_settings_update(array $in): ?string {
         }
         if (!empty($in['remove_key'])) unset($r['api_key']);
         if (array_key_exists('model', $in)) {
-            if (!in_array($in['model'], TR_REVIEW_MODELS, true)) return 'Modello non disponibile.';
+            if (!is_string($in['model']) || !in_array($in['model'], tr_model_ids(), true)) return 'Modello non disponibile.';
             $r['model'] = $in['model'];
         }
         if (array_key_exists('effort', $in)) {

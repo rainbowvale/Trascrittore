@@ -588,6 +588,39 @@ def test_review_claude_code():
         "Ci vediamo ad Assisi alle sette."                                       # resta quella di prima
 
 
+def test_review_models():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace as NS
+
+    from trascrittore import review as R
+    from trascrittore import web_settings as W
+
+    # un modello uscito dopo questa versione: prezzo del più recente della stessa famiglia
+    assert R.price_for("claude-opus-5-6") == R.PRICES["claude-opus-5-6"]
+    assert R.price_for("claude-opus-7-1") == R.PRICES["claude-opus-5-6"]
+    assert R.price_for("claude-sonnet-9") == R.PRICES["claude-sonnet-5-6"]
+    assert R.price_for("claude-nuovo-1") is None and R.cost_usd("claude-nuovo-1", {"in": 1}) is None
+
+    def m(i, name, day):
+        return NS(id=i, display_name=name, created_at=datetime(2026, 12, day, tzinfo=timezone.utc))
+
+    class Models:
+        def list(self, **kw):
+            assert kw.get("lifecycle") == ["active"]
+            return iter([m("claude-opus-5-5", "Claude Opus 5.5", 1), m("claude-opus-7", "Claude Opus 7", 20),
+                         m("qualcos-altro", "x", 5)])
+
+    got = R.list_models({}, client=NS(models=Models()))
+    assert [x["id"] for x in got] == ["claude-opus-7", "claude-opus-5-5"]   # dal più nuovo, solo Claude
+    assert got[0]["name"] == "Claude Opus 7" and got[0]["created_at"].startswith("2026-12-20")
+
+    cfg = {"review": {"model": "claude-opus-5-5"}}
+    W.apply(cfg, {"review": {"model": "claude-opus-7"}})
+    assert cfg["review"]["model"] == "claude-opus-7"                       # anche un modello nuovo
+    W.apply(cfg, {"review": {"model": "rm -rf /"}})
+    assert cfg["review"]["model"] == "claude-opus-7"                       # niente valori strani
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

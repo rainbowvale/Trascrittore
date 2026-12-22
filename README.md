@@ -188,8 +188,12 @@ alto a destra):
   incolla nella pagina. Resta sul server, in `var/settings.json` (permessi 600, mai
   raggiungibile dal web). La pagina ne mostra solo le ultime quattro cifre e rifiuta le
   chiavi Admin.
-- **Modello.** Claude Opus 5.5 (consigliato), Sonnet 5.5, Haiku 5.5 o Fable 5.2. Accanto a
-  ognuno c'è il costo stimato al mese, calcolato sui vocali degli ultimi 30 giorni.
+- **Modello.** L'elenco non è fisso: il Mac lo legge dall'account Anthropic (Models API,
+  gratis) una volta al giorno, insieme alla prova della chiave, così i modelli nuovi
+  compaiono da soli. In vista c'è il più recente di ogni famiglia (Opus consigliato, Sonnet,
+  Haiku, Fable); le versioni precedenti sono sotto «Altri modelli». Accanto a ognuno c'è il
+  costo stimato al mese, calcolato sui vocali degli ultimi 30 giorni; per un modello non
+  ancora in listino si usa il prezzo del più recente della stessa famiglia.
 - **Ragionamento (effort).** Basso, medio o alto. Per questo lavoro il consigliato è
   **medio**: si tratta di dividere le frasi, mettere la punteggiatura e riconoscere le
   parole capite male usando il contesto della giornata, e medio basta. Alto costa di più e qui aggiunge poco.
@@ -197,7 +201,7 @@ alto a destra):
   giorno in poi: i giorni precedenti sono l'arretrato (vedi sotto).
 
 Il Mac legge queste impostazioni a ogni giro, cioè ogni ora. Quando cambiano la chiave o il
-modello prova l'accesso, gratis, e rimanda l'esito alla pagina: «Funziona» oppure «Non
+modello, e comunque una volta al giorno, prova l'accesso, gratis, e rimanda l'esito alla pagina: «Funziona» oppure «Non
 funziona» con il motivo. Per non aspettare il giro c'è `./trascrittore review --check`.
 Quello che è salvato nella pagina vale più di `config.local.json`.
 

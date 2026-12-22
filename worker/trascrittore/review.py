@@ -38,14 +38,20 @@ MAX_TOKENS = 64000              # testo rivisto e ragionamento; nel lotto non ci
 PREV_LINES = 12                 # ultimi messaggi prima della giornata, come contesto
 PREV_CHARS = 500                # di quelle righe se ne manda al massimo tanto ciascuna
 
-# Dollari per milione di token, listino Anthropic (novembre 2026): input, output, lettura dalla
+# Dollari per milione di token, listino Anthropic (dicembre 2026): input, output, lettura dalla
 # cache. Le elaborazioni in blocco costano la metà. Serve solo a stimare e a tenere il conto.
+# I modelli nuovi che non sono qui si stimano con il prezzo del più recente della stessa famiglia.
 PRICES = {
+    "claude-opus-5-6": (4.00, 20.00, 0.20),
     "claude-opus-5-5": (4.00, 20.00, 0.20),
+    "claude-sonnet-5-6": (2.00, 10.00, 0.10),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
     "claude-fable-5-2": (8.00, 40.00, 0.20),
+    "claude-mythos-5-2": (8.00, 40.00, 0.20),
 }
+FAMILIES = ("fable", "mythos", "opus", "sonnet", "haiku")
+MODEL_RE = re.compile(r"claude-[a-z0-9][a-z0-9.\-]{1,62}")
 BATCH_DISCOUNT = 0.5                  # solo per i lotti di prima della v0.6.1
 WORKERS = 4                           # giornate mandate a Claude insieme
 DEFAULT_TOKENS_PER_CHAR = 1 / 2.8     # finché non c'è un lotto già fatto da cui misurarlo
@@ -201,10 +207,44 @@ def check_access(cfg: dict, client=None) -> str:
     return getattr(info, "display_name", None) or cfg["review"]["model"]
 
 
+def list_models(cfg: dict, client=None) -> list[dict]:
+    """I modelli Claude che questo account può usare, dal più nuovo (gratis: Models API).
+    Così nelle Impostazioni compaiono anche quelli usciti dopo questa versione."""
+    sdk = _sdk()
+    client = client or make_client(cfg)
+    out = []
+    try:
+        for m in client.models.list(limit=100, lifecycle=["active"]):   # niente ritirati
+            mid = getattr(m, "id", "") or ""
+            if not MODEL_RE.fullmatch(mid):
+                continue
+            created = getattr(m, "created_at", None)
+            out.append({"id": mid, "name": getattr(m, "display_name", None) or mid,
+                        "created_at": created.isoformat() if hasattr(created, "isoformat") else str(created or "")})
+    except (TypeError, sdk.APIError) as exc:
+        raise _api_error(exc) from exc
+    out.sort(key=lambda m: m["created_at"], reverse=True)
+    return out
+
+
 # ── Costi ───────────────────────────────────────────────────────────────────
 
+def family(model: str) -> str | None:
+    return next((f for f in FAMILIES if f"-{f}" in model), None)
+
+
+def price_for(model: str) -> tuple[float, float, float] | None:
+    """Il prezzo del modello; per uno nuovo non in listino quello del più recente della famiglia."""
+    if model in PRICES:
+        return PRICES[model]
+    fam = family(model)
+    same = sorted((m for m in PRICES if family(m) == fam),
+                  key=lambda m: tuple(int(x) for x in re.findall(r"\d+", m)), reverse=True) if fam else []
+    return PRICES[same[0]] if same else None
+
+
 def cost_usd(model: str, usage: dict, batch: bool = False) -> float | None:
-    price = PRICES.get(model)
+    price = price_for(model)
     if not price:
         return None
     p_in, p_out, p_read = price
@@ -418,7 +458,13 @@ def month_costs(conn, cfg: dict) -> dict:
         notes += len(nmap)
         out_chars += sum(r[1] or 0 for r in rows)
     out = {}
-    for model in PRICES:
+    try:
+        offered = [m["id"] for m in json.loads(D.meta_get(conn, "review_models") or "[]")]
+    except (json.JSONDecodeError, TypeError, KeyError):
+        offered = []
+    for model in offered or list(PRICES):
+        if not price_for(model):
+            continue
         tpc, opn, measured = _ratios(conn, model)
         t_out = _output_tokens(notes, out_chars, tpc, opn, measured)
         out[model] = round(cost_usd(model, {"in": int(chars * tpc), "out": t_out}) or 0, 2)
@@ -521,6 +567,8 @@ def _apply_message(conn, chat_id: int, nmap: dict, msg, model: str, tot: dict, u
         tot["failed"] += _set_failed(conn, chat_id, ids, "Claude non ha voluto rivedere questo giorno")
     elif msg.stop_reason == "max_tokens":
         tot["failed"] += _set_failed(conn, chat_id, ids, "La risposta di Claude è stata troncata")
+    elif msg.stop_reason == "schema_enforcement_failed":     # modelli 5.6 e successivi: va ripetuta
+        tot["failed"] += _set_failed(conn, chat_id, ids, "Risposta di Claude fuori formato")
     elif (data := _parse(msg)) is None:
         tot["failed"] += _set_failed(conn, chat_id, ids, "Risposta di Claude illeggibile")
     else:

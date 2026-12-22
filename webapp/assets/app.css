@@ -484,6 +484,12 @@ mark { padding: 0 2px; border-radius: 4px; background: var(--accent-mark); color
   padding: 2px 8px; border-radius: 99px; background: var(--accent); color: #FFFFFF;
   font-size: 11px; font-weight: 600; letter-spacing: 0.01em;
 }
+.more-models { margin-top: 4px; }
+.more-models summary {
+  cursor: pointer; padding: 8px 2px; font-size: 13px; font-weight: 600; color: var(--text-2);
+}
+.more-models summary:hover { color: var(--text); }
+.more-models .opts { margin-top: 4px; }
 .set .seg { max-width: 420px; }
 .switchrow { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .switchrow > div { display: flex; flex-direction: column; gap: 6px; }

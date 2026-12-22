@@ -620,13 +620,49 @@
   // ── Vista: impostazioni della revisione con Claude ────────────────────────
   // La chiave si salva sul server e non torna mai qui: se ne vedono le ultime quattro cifre.
   // Il Mac legge le impostazioni a ogni giro, prova la chiave e ne rimanda l'esito.
-  const MODELS = [
-    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', tag: 'Consigliato',
-      note: 'Il più adatto a questo lavoro: attento al contesto, a un costo contenuto.' },
-    { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', note: 'Costa la metà di Opus, un po\' meno attento ai dettagli.' },
-    { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', note: 'Costa pochissimo, ma si lascia sfuggire più errori.' },
-    { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', note: 'Il più potente, al doppio del prezzo di Opus: qui serve di rado.' },
+  // I modelli arrivano dall'API (il Mac li legge a ogni prova della chiave): quelli nuovi
+  // compaiono da soli. Questo elenco serve solo finché il Mac non li ha ancora letti.
+  const FALLBACK_MODELS = [
+    { id: 'claude-opus-5-6', name: 'Claude Opus 5.6' }, { id: 'claude-sonnet-5-6', name: 'Claude Sonnet 5.6' },
+    { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5' }, { id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' }, { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
   ];
+  const FAMILIES = [
+    ['opus', 'Il più adatto a questo lavoro: attento al contesto, a un costo contenuto.'],
+    ['sonnet', 'Costa la metà di Opus, un po\' meno attento ai dettagli.'],
+    ['haiku', 'Costa pochissimo, ma si lascia sfuggire più errori.'],
+    ['fable', 'Il più potente, al doppio del prezzo di Opus: qui serve di rado.'],
+    ['mythos', 'Come Fable, riservato alle organizzazioni verificate.'],
+  ];
+  const famOf = (id) => FAMILIES.findIndex(([f]) => id.includes(`-${f}`));
+  const verOf = (id) => (id.match(/\d+/g) || []).map(Number);
+  const newer = (a, b) => {                       // il più nuovo prima: per data, se no per versione
+    if (a.created_at && b.created_at && a.created_at !== b.created_at) return a.created_at < b.created_at ? 1 : -1;
+    const x = verOf(a.id); const y = verOf(b.id);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (y[i] || 0) - (x[i] || 0);
+    return 0;
+  };
+
+  // In vista il più recente di ogni famiglia; gli altri (versioni precedenti) sotto «Altri modelli».
+  function modelGroups(r) {
+    const list = (r.models && r.models.length ? r.models : FALLBACK_MODELS).slice();
+    if (r.model && !list.some((m) => m.id === r.model)) list.push({ id: r.model, name: r.model });
+    list.sort(newer);
+    const main = []; const rest = []; const seen = new Set();
+    for (const m of list) {
+      const f = famOf(m.id);
+      if (f >= 0 && !seen.has(f)) { seen.add(f); main.push(m); } else rest.push(m);
+    }
+    main.sort((a, b) => famOf(a.id) - famOf(b.id));
+    const month = Date.now() - 30 * 864e5;
+    const deco = (m, latest) => {
+      const f = famOf(m.id);
+      return { ...m,
+        tag: latest && f === 0 ? 'Consigliato' : (m.created_at && Date.parse(m.created_at) > month ? 'Nuovo' : ''),
+        note: f < 0 ? 'Modello nuovo: si prova al prossimo giro.' : (latest ? FAMILIES[f][1] : 'Versione precedente.') };
+    };
+    return { main: main.map((m) => deco(m, true)), rest: rest.map((m) => deco(m, false)) };
+  }
   const EFFORTS = [['low', 'Basso'], ['medium', 'Medio'], ['high', 'Alto']];
   const usd = (v) => `${Number(v || 0).toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $`;
   const fmtDate = (day) => utcDate(day).toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
@@ -678,16 +714,23 @@
   }
 
   function modelCard(r, cost) {
-    const opts = MODELS.map((m) => {
+    const g = modelGroups(r);
+    const opt = (m) => {
       const c = cost && cost[m.id] > 0 ? `circa ${usd(cost[m.id])} al mese` : '';
-      return `<label class="opt"><input type="radio" name="model" value="${m.id}"${m.id === r.model ? ' checked' : ''}>
-        <span class="opt-body"><span class="opt-head"><b>${m.name}</b>${m.tag ? `<span class="tag">${m.tag}</span>` : ''}
+      return `<label class="opt"><input type="radio" name="model" value="${esc(m.id)}"${m.id === r.model ? ' checked' : ''}>
+        <span class="opt-body"><span class="opt-head"><b>${esc(m.name)}</b>${m.tag ? `<span class="tag">${m.tag}</span>` : ''}
         ${c ? `<span class="opt-cost">${c}</span>` : ''}</span><span class="opt-note">${m.note}</span></span></label>`;
-    }).join('');
+    };
+    const restOpen = g.rest.some((m) => m.id === r.model) ? ' open' : '';
+    const rest = g.rest.length
+      ? `<details class="more-models"${restOpen}><summary>Altri modelli (${g.rest.length})</summary>
+          <div class="opts">${g.rest.map(opt).join('')}</div></details>` : '';
     return `<section class="card set" aria-labelledby="set-model"><h2 id="set-model">Modello</h2>
-      <div class="opts" role="radiogroup" aria-labelledby="set-model">${opts}</div>
-      ${cost && Object.values(cost).some((v) => v > 0)
-    ? '<p class="set-note">Costi stimati sui vocali degli ultimi 30 giorni, con le richieste immediate a prezzo pieno.</p>' : ''}
+      <div class="opts" role="radiogroup" aria-labelledby="set-model">${g.main.map(opt).join('')}${rest}</div>
+      <p class="set-note">${r.models && r.models.length
+    ? 'L\'elenco viene dall\'account Anthropic e si aggiorna da solo una volta al giorno: i modelli nuovi compaiono qui.'
+    : 'L\'elenco completo dei modelli arriva dopo la prima prova della chiave.'}
+      ${cost && Object.values(cost).some((v) => v > 0) ? ' Costi stimati sui vocali degli ultimi 30 giorni, con le richieste immediate a prezzo pieno.' : ''}</p>
       ${flash('model')}</section>`;
   }
 

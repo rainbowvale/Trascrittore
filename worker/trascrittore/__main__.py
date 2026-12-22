@@ -305,7 +305,7 @@ def sync_web_settings(conn, cfg: dict, force: bool = False) -> dict | None:
     if not rv.get("api_key"):
         return None
     fp = W.key_fp(rv["api_key"])
-    sig = f"{fp}:{rv['model']}"
+    sig = f"{fp}:{rv['model']}:{D.now_iso()[:10]}"      # una volta al giorno: escono modelli nuovi
     if not force and conn is not None and D.meta_get(conn, "review_check_sig") == sig:
         return None
     result = {"key_fp": fp, "model": rv["model"], "checked_at": D.now_iso()}
@@ -313,6 +313,13 @@ def sync_web_settings(conn, cfg: dict, force: bool = False) -> dict | None:
         result.update(ok=True, model_name=R.check_access(cfg), error=None)
     except R.ReviewError as exc:
         result.update(ok=False, model_name=None, error=str(exc))
+    try:                                                # i modelli tra cui scegliere nelle Impostazioni
+        result["models"] = R.list_models(cfg)
+        if conn is not None:
+            D.meta_set(conn, "review_models", json.dumps(result["models"], ensure_ascii=False))
+            conn.commit()
+    except R.ReviewError as exc:
+        log.warning("Elenco dei modelli non letto: %s", exc)
     log.info("Chiave della web-app provata: %s", "funziona" if result["ok"] else result["error"])
     if W.push_check(cfg, result) and result["ok"] and conn is not None:
         D.meta_set(conn, "review_check_sig", sig)

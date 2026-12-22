@@ -19,7 +19,7 @@ from .publish import _ssh_base
 
 log = logging.getLogger("trascrittore.settings")
 
-MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
+MODEL_RE = re.compile(r"claude-[a-z0-9][a-z0-9.\-]{1,62}")   # qualunque modello: lo verifica la prova
 EFFORTS = ("low", "medium", "high")
 KEY_RE = re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,250}")
 
@@ -67,7 +67,7 @@ def apply(cfg: dict, data: dict | None) -> bool:
     out = cfg["review"]
     key = rv.get("api_key")
     out["api_key"] = key if isinstance(key, str) and KEY_RE.fullmatch(key) else ""
-    if rv.get("model") in MODELS:
+    if isinstance(rv.get("model"), str) and MODEL_RE.fullmatch(rv["model"]):
         out["model"] = rv["model"]
     if rv.get("effort") in EFFORTS:
         out["effort"] = rv["effort"]
