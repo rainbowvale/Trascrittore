@@ -46,6 +46,8 @@ RELISTEN = (6.0, 11.0)          # da quanti secondi prima si riascolta
 # del vocale si perde. Un tratto così lungo con la voce ma quasi senza parole è sospetto.
 STUCK_SECS = 5.0
 STUCK_WORDS = 0.8               # parole al secondo; parlando se ne dicono da 2 a 4
+# Lettere cirilliche, arabe, giapponesi, cinesi o coreane in un vocale italiano: è un altro inceppamento.
+_ALIEN = re.compile(r"[\u0400-\u06ff\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 
 class WhisperBroken(RuntimeError):
@@ -144,18 +146,21 @@ class Transcriber:
         return False
 
     def _again(self, audio, segments: list[dict]) -> list[dict]:
-        """Se Whisper si è inceppato riprova senza il suggerimento dei nomi, che a volte ne è la causa,
-        e tiene la trascrizione più completa."""
-        lost = lost_speech(audio, segments)
-        if lost < (STUCK_SECS / 2 if segments else 1.0):
+        """Se Whisper si è inceppato riprova senza il suggerimento dei nomi, che a volte ne è la causa.
+        La seconda versione vale solo se recupera davvero il parlato perso: per il resto i nomi e la
+        punteggiatura della prima sono migliori."""
+        text = " ".join(s["text"] for s in segments)
+        lost, alien = lost_speech(audio, segments), bool(_ALIEN.search(text))
+        if not alien and lost < (STUCK_SECS / 2 if segments else 1.0):
             return segments
         other = clean_segments(self._whisper(audio, prompt=False).get("segments") or [])
-        text, new = (" ".join(s["text"] for s in x) for x in (segments, other))
-        if spoken_words(new) <= spoken_words(text) or lost_speech(audio, other) >= lost \
-                or (_LONE_THANKS.fullmatch(new) and not segments):
+        new = " ".join(s["text"] for s in other)
+        had, got = spoken_words(text), spoken_words(new)
+        fuller = got - had >= max(5, lost / 2, 0.04 * had) and lost_speech(audio, other) <= lost / 2
+        cleaner = alien and got >= 0.6 * had
+        if _ALIEN.search(new) or not (fuller or cleaner):
             return segments
-        log.info("Whisper si era inceppato: trascrizione rifatta (da %d a %d parole)", spoken_words(text),
-                 spoken_words(new))
+        log.info("Whisper si era inceppato: trascrizione rifatta (da %d a %d parole)", had, got)
         return other
 
     def transcribe(self, path: Path) -> dict:

@@ -1127,6 +1127,13 @@ def test_whisper_gets_stuck():
     assert run([(0, 4, "Allora domani passo da Bruno."), (15, 20, "per cena portate voi il dolce, ciao.")], whole)[0] == good
     kept, asked = run([(0, 20, "Mamma mia mamma mia mamma mia")], [(0, 20, "Mamma mamma")])
     assert kept.startswith("Mamma mia") and asked == [True, False]           # la riprova non è meglio
+    # una parola in più non basta per cambiare un testo buono con uno senza nomi né punteggiatura
+    talk = [(0, 6, good), (12, 20, good.replace("Bruno", "Carla"))]
+    kept, asked = run(talk, [(0, 12, good.lower() + " ecco"), (12, 20, good.lower())])
+    assert "Bruno" in kept and "ecco" not in kept and asked == [True, False]
+    # lettere di un altro alfabeto: si tiene la seconda prova, se non ne ha anche lei
+    odd = [(0, 20, good + " \u306b\u3041 poi ciao")]
+    assert run(odd, whole) == (good, [True, False]) and run(odd, odd)[0].endswith("poi ciao")
     silence = np.zeros(20 * W.SAMPLE_RATE, dtype=np.float32)
     assert run([(0, 20, "!")], whole, silence) == ("", [True])               # silenzio: niente da recuperare
     assert run([(0, 20, "!")], [(0, 20, "Grazie a tutti.")]) == ("", [True, False])

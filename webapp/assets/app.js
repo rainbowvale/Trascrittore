@@ -124,10 +124,11 @@
   }
 
   // ── API ───────────────────────────────────────────────────────────────────
-  async function api(path, params = {}) {
-    const url = new URL('api/' + path, location.href);
-    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-    const r = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+  async function request(url, options = {}) {
+    let r;
+    try {
+      r = await fetch(url, { credentials: 'same-origin', ...options, headers: { Accept: 'application/json', ...options.headers } });
+    } catch { throw new Error('Il server non risponde. Controlla la connessione e riprova.'); }
     if (r.status === 401) { location.reload(); throw new Error('Sessione scaduta: accedi di nuovo.'); }
     let j;
     try { j = await r.json(); } catch { throw new Error(`Risposta non valida dal server (${r.status})`); }
@@ -135,30 +136,28 @@
     return j;
   }
 
-  // Le uniche scritture: le impostazioni. JSON e stessa origine (il server rifiuta il resto).
-  async function apiPost(path, data) {
-    const r = await fetch(new URL('api/' + path, location.href), {
-      method: 'POST', credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(data),
-    });
-    if (r.status === 401) { location.reload(); throw new Error('Sessione scaduta: accedi di nuovo.'); }
-    let j;
-    try { j = await r.json(); } catch { throw new Error(`Risposta non valida dal server (${r.status})`); }
-    if (!r.ok) throw new Error(j.error || `Errore ${r.status}`);
-    return j;
+  function api(path, params = {}) {
+    const url = new URL('api/' + path, location.href);
+    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+    return request(url);
   }
+
+  // Le uniche scritture: le impostazioni. JSON e stessa origine (il server rifiuta il resto).
+  const apiPost = (path, data) => request(new URL('api/' + path, location.href),
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
 
   const busy = (on) => content.setAttribute('aria-busy', on ? 'true' : 'false');
   const noticeCard = (text) => `<section class="card notice"><p>${esc(text)}</p></section>`;
   function showError(msg) {
     busy(false);
     body.classList.remove('has-bar');
-    content.innerHTML = `<section class="card notice err" role="alert">${ico('alert', 18)}<p>${esc(msg)}</p></section>`;
+    content.innerHTML = `<section class="card notice err" role="alert">${ico('alert', 18)}<p>${esc(msg)}</p>
+      <button type="button" class="btn" data-retry>Riprova</button></section>`;
   }
 
   // ── Vista corrente: classi, intestazione, pannello laterale ───────────────
   function enterView(v) {
-    if (state.view === 'search' && v !== 'search' && state.search && state.search.key) {
+    if (state.view === 'search' && v !== 'search' && state.search && state.search.ready) {
       state.searchSnap = { key: state.search.key, html: content.innerHTML, y: window.scrollY,
                            page: state.search.page, by: state.search.by };
     }
@@ -389,15 +388,14 @@
   // etichetta dei vocali riletti da Claude, anche quando non c'era niente da correggere
   const aiPill = `<span class="pill-ai">${ico('sparkles', 12, 2)}Rivisto dall'AI</span>`;
 
-  // Trascrizione rivista da Claude: le parole corrette sono evidenziate, i pezzi incerti
-  // sottolineati; un tocco spiega che cosa aveva scritto Whisper (o perché è incerto).
+  // Trascrizione rivista da Claude. I punti incerti sono sempre sottolineati; le parole corrette si
+  // evidenziano a richiesta, perché sono tante e disturbano la lettura. Un tocco spiega che cosa
+  // aveva scritto Whisper (o perché il pezzo è incerto).
   function reviewedText(marks) {
     return marks.map((p) => {
       if (typeof p === 'string') return linkify(p);
-      if (p.o !== undefined) {
-        return `<mark class="fx" tabindex="0" data-o="${esc(p.o)}" data-r="${esc(p.r || '')}">${esc(p.t)}</mark>`;
-      }
-      return `<span class="dub" tabindex="0" data-d="${esc(p.d || '')}">${esc(p.t)}</span>`;
+      if (p.o !== undefined) return `<span class="fx" data-o="${esc(p.o)}" data-r="${esc(p.r || '')}">${esc(p.t)}</span>`;
+      return `<span class="dub" role="button" tabindex="0" data-d="${esc(p.d || '')}">${esc(p.t)}</span>`;
     }).join('');
   }
 
@@ -409,9 +407,10 @@
     const og = Boolean(m.review);       // il testo è cambiato, anche solo nella punteggiatura
     return `<p class="tr rv">${reviewedText(m.marks)}</p>`
       + (og ? `<p class="tr og" hidden>${linkify(m.transcript || '')}</p>` : '')
-      + `<div class="rv-foot"><span class="rv-what">${what}</span>`
-      + (og ? '<button type="button" class="linkbtn" data-og aria-pressed="false">Mostra il testo di Whisper</button>' : '')
-      + '</div>';
+      + `<div class="rv-foot"><span class="rv-what">${what}</span><span class="rv-btns">`
+      + (nf ? '<button type="button" class="linkbtn" data-fx>Evidenzia le correzioni</button>' : '')
+      + (og ? '<button type="button" class="linkbtn" data-og>Testo di Whisper</button>' : '')
+      + '</span></div>';
   }
 
   function transcriptBlock(m) {
@@ -722,7 +721,7 @@
     return `<section class="card set" aria-labelledby="set-key"><h2 id="set-key">Chiave API di Anthropic</h2>
       <p class="set-help">Serve per far rileggere le trascrizioni a Claude. Si crea nella Console di Anthropic, alla voce
         <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">API Keys</a>.
-        Resta sul server: qui se ne vedono solo le ultime quattro cifre.</p>
+        Si salva cifrata e la può aprire solo il Mac: qui se ne vedono le ultime quattro cifre.</p>
       ${inner}${flash('key')}</section>`;
   }
 
@@ -756,19 +755,31 @@
       ${flash('effort')}</section>`;
   }
 
-  function autoCard(r) {
+  // «behind»: i vocali dei giorni in cui la revisione automatica era spenta, contati dal Mac.
+  function autoCard(r, behind) {
+    const left = behind && behind.notes > 0 ? behind : null;
+    const one = left && left.notes === 1;
+    const which = left ? `${plural(left.notes, 'vocale', 'vocali')} di ${plural(left.days, 'giorno', 'giorni')}` : '';
     let note;
     if (r.enabled) {
       note = `Attiva${r.since ? ` dal ${esc(fmtDate(r.since))}` : ''}: ogni mattina, dopo l'aggiornamento, Claude rilegge i vocali del giorno prima.`;
       if (!r.has_key) note += ' <b>Manca la chiave</b>: finché non c\'è, la revisione non parte.';
     } else {
-      note = 'Spenta: i vocali nuovi restano come li ha scritti Whisper.';
+      note = 'Spenta: i vocali nuovi restano come li ha scritti Whisper. Se la riaccendi riparte da oggi.';
+      if (left) note += ` Finora ${one ? 'è rimasto' : 'sono rimasti'} da rivedere ${which}.`;
+    }
+    let ask = '';
+    if (r.enabled && r.paused_from && left) {
+      const cost = left.cost && left.cost[r.model] > 0 ? `, circa ${usd(left.cost[r.model])}` : '';
+      ask = `<div class="set-ask"><p>Mentre era spenta ${one ? 'è rimasto' : 'sono rimasti'} da rivedere ${which}${cost}.</p>
+        <div class="set-btns"><button type="button" class="btn" data-act="catch-up">Rivedi anche ${one ? 'questo' : 'questi'}</button>
+        <button type="button" class="btn" data-act="leave">${one ? 'Lascialo' : 'Lasciali'} così</button></div></div>`;
     }
     return `<section class="card set" aria-labelledby="set-auto"><div class="switchrow"><div>
         <h2 id="set-auto">Revisione automatica</h2>
         <p class="set-help">Fa rivedere da sola, ogni giorno, le trascrizioni dei vocali nuovi.</p></div>
         <button type="button" class="switch" role="switch" aria-checked="${r.enabled}" aria-labelledby="set-auto" data-act="toggle-auto"><span></span></button></div>
-      <p class="set-note${r.enabled && !r.has_key ? ' warn' : ''}">${note}</p>${flash('auto')}</section>`;
+      <p class="set-note${r.enabled && !r.has_key ? ' warn' : ''}">${note}</p>${ask}${flash('auto')}</section>`;
   }
 
   function reviewStatsCard(st, err) {
@@ -792,8 +803,8 @@
     const r = d.review;
     content.innerHTML = `<section class="card dayhead" aria-labelledby="view-title"><div class="dh-title">
         <h1 id="view-title">Impostazioni</h1><p>Revisione delle trascrizioni con Claude</p></div></section>`
-      + keyCard(r) + modelCard(r, d.stats && d.stats.month_cost) + effortCard(r) + autoCard(r)
-      + reviewStatsCard(d.stats, d.review_error);
+      + keyCard(r) + modelCard(r, d.stats && d.stats.month_cost) + effortCard(r)
+      + autoCard(r, d.stats && d.stats.left_behind) + reviewStatsCard(d.stats, d.review_error);
     const el = focusSel ? $(focusSel, content) : null;
     if (el) el.focus();
   }
@@ -868,6 +879,10 @@
       const on = !conf.data.review.enabled;
       saveSettings({ enabled: on }, 'auto', on ? 'Revisione automatica attivata.' : 'Revisione automatica spenta.',
         '[data-act="toggle-auto"]');
+    } else if (act.dataset.act === 'catch-up') {
+      saveSettings({ catch_up: true }, 'auto', 'Claude li rivede al prossimo giro, entro un\'ora.', '[data-act="toggle-auto"]');
+    } else if (act.dataset.act === 'leave') {
+      saveSettings({ catch_up: false }, 'auto', 'Restano come li ha scritti Whisper.', '[data-act="toggle-auto"]');
     }
   });
 
@@ -1002,7 +1017,7 @@
     enterView('search');
     state.current = null;
     const key = searchHash(q, f);
-    state.search = { q, f, page: 0, key, by: {} };
+    state.search = { q, f, page: 0, key, by: {}, ready: false };
     qInput.value = q;
     syncClear();
     renderFilters();
@@ -1014,6 +1029,9 @@
       state.search.by = snap.by;
       updateCounts(snap.by || {});
       content.innerHTML = snap.html;
+      state.search.ready = true;
+      const more = $('#more', content);              // lasciata mentre ne caricava altri
+      if (more) { more.disabled = false; more.textContent = 'Mostra altri risultati'; }
       busy(false);
       window.scrollTo(0, snap.y);
       return;
@@ -1035,6 +1053,7 @@
       html = searchHead(q, f, r.total) + groupByDay(r.results).map(dayCard).join('') + (r.more ? moreButton() : '');
     }
     content.innerHTML = html;
+    state.search.ready = true;
     busy(false);
     window.scrollTo(0, 0);
   }
@@ -1158,16 +1177,29 @@
     tip.style.top = `${(above ? r.top - h - 8 : r.bottom + 8) + window.scrollY}px`;
     el.setAttribute('aria-describedby', 'tip');
     tipFor = el;
+    announce(Array.from(tip.children, (x) => x.textContent).join('. '));
+  }
+
+  function toggleFixes(btn) {
+    const text = $('.tr.rv', btn.closest('.voice'));
+    const on = text.classList.toggle('show-fx');
+    hideTip();
+    for (const el of $$('.fx', text)) {              // da tastiera ci si passa solo quando si vedono
+      if (on) el.setAttribute('role', 'button'); else el.removeAttribute('role');
+      if (on) el.setAttribute('tabindex', '0'); else el.removeAttribute('tabindex');
+    }
+    btn.textContent = on ? 'Nascondi le correzioni' : 'Evidenzia le correzioni';
   }
 
   function toggleOriginal(btn) {
     const box = btn.closest('.voice');
-    const showOrig = btn.getAttribute('aria-pressed') !== 'true';
+    const showOrig = !$('.tr.rv', box).hidden;
+    const fx = $('[data-fx]', box);
     hideTip();
     $('.tr.rv', box).hidden = showOrig;
     $('.tr.og', box).hidden = !showOrig;
-    btn.setAttribute('aria-pressed', String(showOrig));
-    btn.textContent = showOrig ? 'Mostra il testo rivisto' : 'Mostra il testo di Whisper';
+    if (fx) fx.hidden = showOrig;                    // nel testo di Whisper non c'è niente da evidenziare
+    btn.textContent = showOrig ? 'Testo rivisto' : 'Testo di Whisper';
   }
 
   document.addEventListener('click', (ev) => {
@@ -1176,13 +1208,16 @@
   window.addEventListener('resize', hideTip);
 
   content.addEventListener('click', (ev) => {
-    const mk = ev.target.closest('.fx, .dub');
+    const mk = ev.target.closest('.show-fx .fx, .dub');
     if (mk) { showTip(mk); return; }
+    const fx = ev.target.closest('[data-fx]');
+    if (fx) { toggleFixes(fx); return; }
     const og = ev.target.closest('[data-og]');
     if (og) { toggleOriginal(og); return; }
     const more = ev.target.closest('#more');
     if (more) { loadMore(more); return; }
-    if (ev.target.closest('[data-reset]')) applyFilter(NO_FILTERS);
+    if (ev.target.closest('[data-reset]')) { applyFilter(NO_FILTERS); return; }
+    if (ev.target.closest('[data-retry]')) { if (state.days.length) route(); else init(); }
   });
 
   content.addEventListener('change', (ev) => {
@@ -1236,7 +1271,7 @@
 
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && tipFor) { const el = tipFor; hideTip(); el.focus(); return; }
-    if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches && ev.target.matches('.fx, .dub')) {
+    if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches && ev.target.matches('.show-fx .fx, .dub')) {
       ev.preventDefault();
       showTip(ev.target);
       return;

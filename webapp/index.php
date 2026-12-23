@@ -17,7 +17,11 @@ $e = static fn($s) => htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8');
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Trascrittore · Cittadino del Mondo</title>
 <meta name="robots" content="noindex, nofollow">
-<meta name="theme-color" content="#ffffff">
+<meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#181D24" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-title" content="Trascrittore">
+<link rel="apple-touch-icon" href="assets/icon-180.png?v=<?= $e($VERSION) ?>">
+<link rel="manifest" href="trascrittore.webmanifest?v=<?= $e($VERSION) ?>">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231677B3'/%3E%3Cpath d='M8 9h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9l-5 4v-4H8a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z' fill='white'/%3E%3Cpath d='M10 13h12M10 17h8' stroke='%231677B3' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
