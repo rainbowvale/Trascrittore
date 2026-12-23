@@ -362,11 +362,15 @@ def sync_web_settings(conn, cfg: dict, force: bool = False) -> dict | None:
     if not W.apply(cfg, W.fetch(cfg)):
         return None
     rv = cfg["review"]
-    if conn is not None:
-        D.meta_set(conn, "web_review", json.dumps(
-            {"has_key": bool(rv.get("api_key")), "model": rv.get("model"), "effort": rv.get("effort"),
-             "enabled": bool(rv.get("enabled")), "since": rv.get("since") or ""}))
-        conn.commit()
+    if conn is not None and W.remember(conn, cfg):
+        mark_dirty(conn)                                # la pagina mostra stime e vocali rimasti indietro
+    known = json.loads((conn is not None and D.meta_get(conn, "review_models")) or "[]")
+    if rv.get("unreadable_fp"):
+        log.error("%s", W.UNREADABLE)
+        result = {"key_fp": rv["unreadable_fp"], "model": rv["model"], "checked_at": D.now_iso(), "ok": False,
+                  "model_name": None, "error": W.UNREADABLE, "models": known}
+        W.push_check(cfg, result)
+        return result
     if not rv.get("api_key"):
         return None
     fp = W.key_fp(rv["api_key"])
@@ -383,10 +387,13 @@ def sync_web_settings(conn, cfg: dict, force: bool = False) -> dict | None:
         if conn is not None:
             D.meta_set(conn, "review_models", json.dumps(result["models"], ensure_ascii=False))
             conn.commit()
-    except R.ReviewError as exc:
+        listed = True
+    except R.ReviewError as exc:                        # resta l'elenco di prima; si riprova al prossimo giro
         log.warning("Elenco dei modelli non letto: %s", exc)
+        result["models"] = known
+        listed = False
     log.info("Chiave della web-app provata: %s", "funziona" if result["ok"] else result["error"])
-    if W.push_check(cfg, result) and result["ok"] and conn is not None:
+    if W.push_check(cfg, result) and result["ok"] and listed and conn is not None:
         D.meta_set(conn, "review_check_sig", sig)
         conn.commit()
     return result
@@ -415,7 +422,9 @@ def do_review(conn, cfg: dict) -> bool:
                 res = R.review_now(conn, cfg, days, client=client)
                 if res and (res["done"] or res["failed"]):
                     mark_dirty(conn)
-        _check_review(conn, cfg, res, R.counts(conn)["failed"] - failed)
+                if res and res["stopped"] == "tasto":      # Ctrl-C: si ferma tutto il giro
+                    raise KeyboardInterrupt
+        _check_review(conn, cfg, None if res and res.get("stopped") else res, R.counts(conn)["failed"] - failed)
     except Exception as exc:  # noqa: BLE001 — la revisione è un di più: backup e pubblicazione si fanno lo stesso
         if isinstance(exc, R.ReviewError):
             log.error("%s", exc)
@@ -600,9 +609,9 @@ def cmd_status(args) -> int:
         print(f"  ⚠ backup non riuscito ({when('backup_error_at')}): {berr}")
     from . import review as R
     rc = R.counts(conn)
+    from . import web_settings as W
     web = json.loads(D.meta_get(conn, "web_review") or "null")     # impostazioni lette dalla web-app
-    if web:
-        cfg["review"].update({k: web[k] for k in ("model", "effort", "enabled", "since") if web.get(k) is not None})
+    cfg = W.remembered(conn, cfg)
     if rc["batches"] or rc["done"] or R.configured(cfg):
         line = f"  revisione AI:   {rc['done']} di {rc['transcribed']} vocali rivisti"
         if rc["done"]:
@@ -624,7 +633,8 @@ def cmd_status(args) -> int:
         print("                  revisione automatica dei giorni nuovi: "
               + (f"attiva{' dal ' + rv['since'] if rv.get('since') else ''}, {rv['model']}, effort {rv['effort']}"
                  if R.configured(cfg) else "spenta")
-              + (" (dalla pagina Impostazioni)" if web else " (review.enabled)"))
+              + (" (dalla pagina Impostazioni)" if web else " (review.enabled)")
+              + (" — manca la chiave: non parte" if web and rv.get("enabled") and not web.get("has_key") else ""))
     rerr = D.meta_get(conn, "review_error")
     if rerr:
         print(f"  ⚠ revisione non riuscita ({when('review_error_at')}): {rerr}")
@@ -633,6 +643,13 @@ def cmd_status(args) -> int:
 
 def _usd(value) -> str:
     return "non stimabile" if value is None else f"{value:.2f} $".replace(".", ",")
+
+
+def _confirm(question: str) -> bool | None:
+    """Chiede conferma nel Terminale. None se non c'è nessuno a cui chiederla (uno script, launchd)."""
+    if not sys.stdin.isatty():
+        return None
+    return input(question).strip().lower() in ("s", "si", "sì", "y", "yes")
 
 
 def _review_range(args) -> tuple[str | None, str | None]:
@@ -675,11 +692,20 @@ def cmd_review(args) -> int:
                 with run_lock():
                     R.recover_interrupted(conn)
             except AlreadyRunning:
-                print("Adesso c'è una revisione in corso: finisce da sola tra poco.")
+                if args.cancel and R.request_stop(conn):
+                    print("Fermo la revisione in corso: non parte nessun'altra giornata. Quelle già mandate a Claude "
+                          "(al massimo\n"
+                          f"{R.WORKERS}) finiscono, perché si pagano comunque, e si salvano.")
+                    if R.configured(cfg):
+                        print("La revisione automatica è accesa: al prossimo giro riparte da dove si è fermata. "
+                              "Per non farla ripartire\nspegnila nella pagina Impostazioni.")
+                    return 0
+                print("Adesso c'è una revisione in corso: finisce da sola tra poco. Per fermarla: "
+                      "./trascrittore review --cancel")
                 return 0
         if args.cancel:
             bid = R.cancel(conn, cfg)
-            print("Nessun lotto in corso." if bid is None else
+            print("Nessuna revisione in corso." if bid is None else
                   "Revisione fermata: quello che Claude ha già fatto si applica al prossimo giro, "
                   "il resto torna da rivedere.")
             return 0
@@ -713,26 +739,42 @@ def cmd_review(args) -> int:
               f"costo stimato {_usd(est['cost'])}" + ("" if est["measured"] else " (stima di massima)") + ".")
         if args.estimate:
             return 0
-        print("Mandati a Claude: ogni giornata torna in un minuto o due.", flush=True)
+        if not args.yes:
+            ok = _confirm("Li mando a Claude? Si pagano con il credito API di Anthropic. [s/N] ")
+            if not ok:
+                print("Non ho mandato niente." if ok is False else
+                      "Non ho mandato niente: qui non posso chiedere conferma. Se va bene così aggiungi --yes.")
+                return 0 if ok is False else 2
+        print("Mandati a Claude: ogni giornata torna in un minuto o due. Ctrl-C per fermarsi.", flush=True)
 
         def progress(day, tot) -> None:
             print(f"  ✔ {day}  (finora {tot['done']} vocali rivisti)", flush=True)
 
+        def stopping(n) -> None:
+            print("\nMi fermo: non parte nessun'altra giornata." + (
+                "" if not n else f" {'Ne aspetto una già mandata' if n == 1 else f'Ne aspetto {n} già mandate'}, che si "
+                f"{'paga' if n == 1 else 'pagano'} comunque.\nCtrl-C di nuovo per non aspettare."), flush=True)
+
         with run_lock():
-            res = R.review_now(conn, cfg, days, model=args.model, on_day=progress)
+            res = R.review_now(conn, cfg, days, model=args.model, on_day=progress, on_stop=stopping)
             if not res:
                 print("Niente da rivedere.")
                 return 0
             t_in, t_out = (f"{res['usage'][k]:,}".replace(",", ".") for k in ("in", "out"))
-            print(f"✔ Revisione finita: {res['done']} vocali rivisti, {res['changed']} con il testo sistemato "
-                  f"({res['fixes']} correzioni, {res['doubts']} dubbi). Costo: {_usd(res['cost'])} "
-                  f"({t_in} token in entrata, {t_out} in uscita).")
+            print(f"{'■ Revisione fermata' if res['stopped'] else '✔ Revisione finita'}: {res['done']} vocali rivisti, "
+                  f"{res['changed']} con il testo sistemato ({res['fixes']} correzioni, {res['doubts']} dubbi). "
+                  f"Costo: {_usd(res['cost'])} ({t_in} token in entrata, {t_out} in uscita).")
+            if res["left"]:
+                print(f"  Giornate lasciate a metà: {res['left']}. Anthropic ne fa pagare una parte, che qui non è contata.")
             if res["failed"]:
                 print(f"  {res['failed']} vocali non riusciti dopo {R.MAX_TRIES} tentativi: «./trascrittore retry» li "
                       "rimette in coda.")
             if res["retry"]:
                 print(f"  {res['retry']} vocali da rimandare: tornano da rivedere.")
             mark_dirty(conn)
+            if res["stopped"] == "tasto":
+                print("  La web-app si aggiorna al prossimo giro.")
+                return 130
             do_publish(conn, cfg)
         return 0
     except R.ReviewError as exc:
@@ -1031,15 +1073,17 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_restore)
     p = sub.add_parser("review", help="revisione delle trascrizioni con Claude",
                        description="Senza opzioni mostra il riepilogo e la stima dei costi; con --month, "
-                                   "--from/--to o --all manda i giorni a Claude.")
+                                   "--from/--to o --all manda i giorni a Claude, dopo aver chiesto conferma. "
+                                   "Mentre lavora, Ctrl-C la ferma: quello che non è partito non si paga.")
     p.add_argument("--month", type=_month_arg, help="i giorni di un mese (AAAA-MM)")
     p.add_argument("--from", dest="first", type=_day_arg, help="dal giorno (AAAA-MM-GG)")
     p.add_argument("--to", dest="last", type=_day_arg, help="fino al giorno (AAAA-MM-GG)")
     p.add_argument("--all", action="store_true", help="tutti i giorni ancora da rivedere")
     p.add_argument("--estimate", action="store_true", help="solo la stima dei costi, senza mandare niente")
+    p.add_argument("-y", "--yes", action="store_true", help="manda i giorni senza chiedere conferma")
     p.add_argument("--wait", action="store_true", help="aspetta il lotto in blocco rimasto in corso (fino alla v0.6)")
     p.add_argument("--model", help="modello diverso da review.model (es. claude-haiku-5-5)")
-    p.add_argument("--cancel", action="store_true", help="ferma il lotto in blocco rimasto in corso (fino alla v0.6)")
+    p.add_argument("--cancel", action="store_true", help="ferma la revisione in corso, anche quella del giro automatico")
     p.add_argument("--check", action="store_true", help="verifica gratis l'accesso a Claude")
     p.add_argument("--key", action="store_true", help="salva una chiave API di Anthropic in config.local.json")
     p.add_argument("--export", dest="export_cc", action="store_true",

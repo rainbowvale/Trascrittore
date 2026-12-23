@@ -468,6 +468,9 @@ def test_review_flow():
         def __exit__(self, *exc):
             return False
 
+        def __iter__(self):
+            return iter(())
+
         def get_final_message(self):
             day = self.params["messages"][0]["content"]
             if "3 maggio" in day:
@@ -610,9 +613,10 @@ def _voice_db(name, notes, status="done"):
 
 
 class _Claude:
-    """Client finto: «reply(numeri, testo)» torna (stop_reason, risposta) oppure solleva un errore."""
+    """Client finto: «reply(numeri, testo)» torna (stop_reason, risposta) oppure solleva un errore.
+    «pieces()» sono i pezzi della risposta che arrivano prima della fine."""
 
-    def __init__(self, reply):
+    def __init__(self, reply, pieces=lambda: ()):
         from types import SimpleNamespace as NS
 
         self.asked = []
@@ -627,6 +631,9 @@ class _Claude:
 
             def __exit__(self, *exc):
                 return False
+
+            def __iter__(self):
+                yield from pieces()
 
             def get_final_message(self):
                 import re
@@ -778,6 +785,351 @@ def test_review_retries():
     assert M.do_review(conn, cfg) is False and "Da più di un giorno" in sent[0]
     M, R, cfg, sent = _main(conn, _Claude(_echo))
     assert M.do_review(conn, cfg) is True and D.meta_get(conn, "review_waiting_since") is None
+
+
+TEN_DAYS = [(n, f"2025-05-{n:02d}", "ciao Anna ci vediamo domani") for n in range(1, 11)]
+
+
+def _rows(conn):
+    return {tuple(r) for r in conn.execute("SELECT review_status, review_attempts FROM messages")}
+
+
+def test_review_stop():
+    """Ctrl-C ferma davvero la revisione: quello che non è partito non si manda, il conto resta giusto."""
+    import signal
+    import threading
+    import time
+
+    days = [d for _, d, _ in TEN_DAYS]
+    before = signal.getsignal(signal.SIGINT)
+    press = lambda: os.kill(os.getpid(), signal.SIGINT)  # noqa: E731
+
+    # quattro giornate mandate, poi Ctrl-C: si aspettano quelle e le altre sei non partono
+    conn = _voice_db("fermata", TEN_DAYS)
+    four, go = threading.Barrier(5), threading.Event()
+
+    def slow(nums, prompt):
+        four.wait(10)
+        go.wait(10)
+        return _echo(nums, prompt)
+    claude = _Claude(slow)
+    M, R, cfg, sent = _main(conn, claude)
+    waiting = []
+    threading.Thread(target=lambda: (four.wait(10), press())).start()
+    res = R.review_now(conn, cfg, days, client=claude, on_stop=lambda n: (waiting.append(n), go.set()))
+    assert waiting == [4] and len(claude.asked) == 4 and signal.getsignal(signal.SIGINT) is before
+    assert (res["stopped"], res["done"], res["retry"], res["left"], res["days"]) == ("tasto", 4, 6, 0, 4)
+    row = conn.execute("SELECT days, notes, input_tokens, output_tokens, cost_usd, ended_at IS NOT NULL "
+                       "FROM review_batches").fetchone()
+    assert tuple(row)[:4] == (4, 4, 4000, 400) and abs(row[4] - (4000 * 4.0 + 400 * 20.0) / 1e6) < 1e-12 and row[5]
+    assert _rows(conn) == {("done", 1), (None, 0)} and len(R.pending_days(conn, cfg)) == 6
+    est = R.estimate(conn, cfg, R.pending_days(conn, cfg))        # stima giusta anche dopo l'interruzione
+    assert est["measured"] and (est["notes"], est["output_tokens"]) == (6, 600)
+    assert 6000 <= est["input_tokens"] < 6600                     # contando tutti i giorni sarebbero 2.500
+
+    # Ctrl-C due volte: si lasciano anche quelle già mandate
+    conn = _voice_db("lasciata", TEN_DAYS)
+
+    def endless():
+        while True:
+            time.sleep(0.02)
+            yield "un pezzo"
+    claude = _Claude(_echo, endless)
+    M, R, cfg, sent = _main(conn, claude)
+    threading.Timer(0.3, press).start()
+    res = R.review_now(conn, cfg, days, client=claude, on_stop=lambda n: press())
+    assert (res["stopped"], res["done"], res["left"], res["retry"]) == ("tasto", 0, 4, 10) and claude.asked == []
+    assert _rows(conn) == {(None, 0)} and "lasciate a metà" in \
+        conn.execute("SELECT outcome FROM review_batches").fetchone()[0]
+
+    # «review --cancel» da un altro Terminale; il giro automatico poi va avanti con il resto
+    conn = _voice_db("annullata", TEN_DAYS)
+    claude = _Claude(_echo)
+    M, R, cfg, sent = _main(conn, claude)
+    R.WORKERS = 1
+    try:
+        other = D.connect(Path(_tmp) / "annullata.sqlite")
+        res = R.review_now(conn, cfg, days, client=_Claude(lambda *a: (time.sleep(0.1), _echo(*a))[1]),
+                           on_day=lambda d, tot: tot["done"] == 2 and R.request_stop(other))
+        assert res["stopped"] == "comando" and 2 <= res["done"] <= 4 and D.meta_get(conn, R.STOP_KEY) is None
+        assert R.request_stop(other) is False                     # niente in corso
+        real = R.review_now
+        R.review_now = lambda *a, **kw: {**res, "stopped": "comando"}
+        assert M.do_review(conn, cfg) is True
+        R.review_now = lambda *a, **kw: {**res, "stopped": "tasto"}
+        try:
+            M.do_review(conn, cfg)
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("Ctrl-C durante il giro non lo ferma")
+        finally:
+            R.review_now = real
+        assert D.meta_get(conn, "publish_pending") == "1"          # quello già rivisto si pubblica
+    finally:
+        R.WORKERS = 4
+
+
+def test_review_accounting_survives_a_crash():
+    """Se il programma muore a metà, quello che Claude ha già risposto resta nel conto."""
+    import subprocess
+
+    conn = _voice_db("conto", TEN_DAYS[:3])
+    kill = ("import json, os, sys; sys.path.insert(0, sys.argv[2])\n"
+            "from types import SimpleNamespace as NS\n"
+            "from pathlib import Path\n"
+            "from trascrittore import config as C, db as D, review as R\n"
+            "R.WORKERS = 1; n = []\n"
+            "class S:\n"
+            "    def __enter__(self): return self\n"
+            "    def __exit__(self, *a): return False\n"
+            "    def __iter__(self): return iter(())\n"
+            "    def get_final_message(self):\n"
+            "        n.append(1)\n"
+            "        if len(n) > 1:\n"
+            "            import time; time.sleep(1); os._exit(9)\n"
+            "        t = json.dumps({'vocali': [{'n': 1, 'testo': 'Ciao Anna, ci vediamo domani.'}], 'dubbi': []})\n"
+            "        return NS(stop_reason='end_turn', content=[NS(type='text', text=t)],\n"
+            "                  usage=NS(input_tokens=1000, output_tokens=100))\n"
+            "conn = D.connect(Path(sys.argv[1]))\n"
+            "R.review_now(conn, C.load(), ['2025-05-01', '2025-05-02', '2025-05-03'],\n"
+            "             client=NS(messages=NS(stream=lambda **p: S())))\n")
+    path, code = str(Path(_tmp) / "conto.sqlite"), str(Path(__file__).resolve().parents[1])
+    assert subprocess.run([sys.executable, "-c", kill, path, code], capture_output=True).returncode == 9
+    from trascrittore import review as R
+    assert R.recover_interrupted(conn) == 2
+    row = conn.execute("SELECT days, notes, input_tokens, output_tokens, cost_usd > 0, outcome FROM review_batches").fetchone()
+    assert tuple(row)[:5] == (1, 1, 1000, 100, 1) and "interrotta" in row[5]
+    assert R._ratios(conn, "claude-opus-5-5")[1:] == (100.0, True)
+
+
+def test_review_confirm():
+    """Prima di spendere si chiede: senza risposta, o senza nessuno a cui chiedere, non parte niente."""
+    import builtins
+    from types import SimpleNamespace as NS
+
+    conn = _voice_db("conferma", TEN_DAYS[:2])
+    claude = _Claude(_echo)
+    M, R, cfg, sent = _main(conn, claude)
+    saved = C.DB_PATH, sys.stdin, builtins.input, M.setup_logging
+    C.DB_PATH, M.setup_logging = Path(_tmp) / "conferma.sqlite", lambda *a: None
+    try:
+        sys.stdin = NS(isatty=lambda: False)
+        assert M.main(["review", "--all"]) == 2 and claude.asked == []
+        sys.stdin = NS(isatty=lambda: True)
+        for answer in ("", "n", "boh"):
+            builtins.input = lambda q, a=answer: a
+            assert M.main(["review", "--all"]) == 0 and claude.asked == []
+        builtins.input = lambda q: "s"
+        assert M.main(["review", "--from", "2025-05-01", "--to", "2025-05-01"]) == 0 and claude.asked == [[1]]
+        sys.stdin = NS(isatty=lambda: False)
+        assert M.main(["review", "--all", "--yes"]) == 0 and claude.asked == [[1], [1]]
+    finally:
+        C.DB_PATH, sys.stdin, builtins.input, M.setup_logging = saved
+
+
+def test_web_settings():
+    """La pagina e il Mac: la chiave sul server non si legge, e riaccendere non costa sorprese."""
+    import shutil
+    import subprocess
+
+    from trascrittore import web_settings as W
+
+    php = shutil.which("php")
+    if not php:
+        print("    (saltata: qui non c'è php)")
+        return
+    home = Path(_tmp) / "server"
+    var = home / "app" / "var"
+    var.mkdir(parents=True)
+    shutil.copytree(Path(__file__).resolve().parents[2] / "webapp" / "lib", home / "app" / "lib")
+    conn = _voice_db("impostazioni", TEN_DAYS)
+    M, R, cfg, sent = _main(conn, _Claude(_echo))
+
+    def fresh():
+        out = C.load()
+        out["publish"].update(enabled=True, ssh_host="x", ssh_user="y", remote_app_dir="app")
+        return out
+
+    def page(data=None):                      # quello che fa api/settings.php
+        r = subprocess.run([php, "-r", 'require "app/lib/settings.php"; tr_settings_seal(); $in = json_decode($argv[1], true);'
+                            'echo json_encode([$in ? tr_settings_update($in) : null, tr_settings_public()]);',
+                            json.dumps(data or {})], cwd=home, check=True, capture_output=True, text=True)
+        return json.loads(r.stdout)
+
+    def on_server():
+        return "".join(f.read_text() for f in var.iterdir())
+    saved = W._ssh, R.check_access, R.list_models
+    # al posto di ssh gli stessi comandi, in una cartella di prova
+    W._ssh = lambda p, target, cmd, stdin=None: subprocess.run(
+        ["bash", "-c", cmd], cwd=home, input=stdin, check=True, capture_output=True, text=True).stdout
+    R.check_access = lambda cfg: "Claude Prova"
+    R.list_models = lambda cfg: [{"id": "claude-opus-7", "name": "Claude Opus 7", "created_at": ""}]
+    key = "sk-ant-" + "prova" * 18
+    try:
+        err, _ = page({"api_key": key})
+        assert "non ha ancora mandato" in err and key not in on_server()      # senza cifrarla non si salva
+        assert W.fetch(fresh()) == {} and "PUBLIC KEY" in (var / "mac_key.pem").read_text()
+        assert oct(W.PRIVATE_KEY.stat().st_mode)[-3:] == "600"
+        err, pub = page({"api_key": key, "model": "claude-opus-5-6"})
+        assert err is None and pub["has_key"] and pub["key_end"] == key[-4:] and pub["check"] is None
+        assert key not in on_server() and key[-20:] not in on_server()
+        c = fresh()
+        assert W.apply(c, W.fetch(c)) and c["review"]["api_key"] == key
+        checked = M.sync_web_settings(conn, c)
+        assert checked["ok"] and page()[1]["check"]["model_name"] == "Claude Prova"
+        assert [m["id"] for m in page()[1]["models"]] == ["claude-opus-7"]
+
+        # chiave salvata in chiaro da una versione di prima: si cifra al primo giro
+        (var / "settings.json").write_text(json.dumps({"review": {"api_key": key, "model": "claude-opus-5-5"}}))
+        c = fresh()
+        assert W.apply(c, W.fetch(c)) and c["review"]["api_key"] == key and key not in on_server()
+        assert W.apply(c, W.fetch(c)) and c["review"]["api_key"] == key
+        assert page()[1]["check"]["ok"] and page()[1]["model"] == "claude-opus-5-5"
+
+        # l'elenco dei modelli non si legge: resta quello di prima e si riprova al giro dopo
+        def offline(cfg):
+            raise R.ReviewError("rete assente")
+        real, R.list_models = R.list_models, offline
+        for _ in range(2):
+            assert M.sync_web_settings(conn, c) is not None
+            assert [m["id"] for m in page()[1]["models"]] == ["claude-opus-7"]
+        R.list_models = real
+        assert M.sync_web_settings(conn, c) is not None and M.sync_web_settings(conn, c) is None   # una al giorno
+
+        # si accende: da oggi. Spenta e riaccesa: i giorni di pausa solo se lo si chiede
+        today = datetime.now(TZ).date()
+        assert page({"enabled": True})[1]["since"] == today.isoformat()
+        old = json.loads((var / "settings.json").read_text())
+        old["review"].update(enabled=False, since="2025-05-04")
+        (var / "settings.json").write_text(json.dumps(old))
+        c = fresh()
+        M.sync_web_settings(conn, c)
+        assert R.left_behind(conn, W.remembered(conn, c))["notes"] == 7            # dal 4 al 10 maggio
+        out = Path(_tmp) / "pubblicato-impostazioni.sqlite"
+        P.build(conn, c, out)
+        behind = json.loads(dict(sqlite3.connect(out).execute("SELECT k, v FROM meta"))["review"])["left_behind"]
+        assert (behind["days"], behind["notes"]) == (7, 7) and behind["cost"]["claude-opus-7"] > 0
+        pub = page({"enabled": True})[1]
+        assert (pub["since"], pub["paused_from"]) == (today.isoformat(), "2025-05-04")
+        c = fresh()
+        assert W.apply(c, W.fetch(c)) and R.pending_days(conn, c, first=c["review"]["since"]) == []
+        assert R.left_behind(conn, c)["notes"] == 7
+        pub = page({"enabled": False})[1]
+        pub = page({"enabled": True})[1]                                           # due volte: non si perde l'inizio
+        assert pub["paused_from"] == "2025-05-04"
+        assert page({"catch_up": True})[1]["since"] == "2025-05-04" and page()[1]["paused_from"] == ""
+        c = fresh()
+        assert W.apply(c, W.fetch(c)) and len(R.pending_days(conn, c, first=c["review"]["since"])) == 7
+        assert R.left_behind(conn, c) is None
+        old = json.loads((var / "settings.json").read_text())
+        old["review"].update(enabled=False)
+        (var / "settings.json").write_text(json.dumps(old))
+        page({"enabled": True})
+        pub = page({"catch_up": False})[1]                                         # «lasciali così»
+        assert (pub["since"], pub["paused_from"], pub["enabled"]) == (today.isoformat(), "", True)
+        c = fresh()
+        c["review"]["since"] = "2025-05-09"                                        # pagina senza data: vale quella locale
+        W.apply(c, {"review": {"model": "claude-opus-5-5"}})
+        assert c["review"]["since"] == "2025-05-09"
+
+        # chiave tolta: Claude non rivede niente, nemmeno con un altro accesso presente sul Mac
+        pub = page({"remove_key": True})[1]
+        assert not pub["has_key"] and pub["key_end"] == "" and "api_key_enc" not in on_server()
+        c = fresh()
+        W.apply(c, W.fetch(c))
+        c["review"]["since"] = "2025-05-01"
+        claude = _Claude(_echo)
+        M, R, _, sent = _main(conn, claude)
+        assert c["review"]["enabled"] and M.do_review(conn, c) is True and claude.asked == []
+
+        # Mac cambiato: la chiave di prima non si legge e la pagina lo dice
+        page({"api_key": key})
+        W.PRIVATE_KEY.unlink()
+        c = fresh()
+        assert M.sync_web_settings(conn, c)["error"] == W.UNREADABLE and c["review"]["api_key"] == ""
+        assert page()[1]["check"]["ok"] is False and "incollala di nuovo" in page()[1]["check"]["error"]
+        assert page({"api_key": key})[0] is None
+        c = fresh()
+        assert W.apply(c, W.fetch(c)) and c["review"]["api_key"] == key
+    finally:
+        W._ssh, R.check_access, R.list_models = saved
+
+
+def test_invented_thanks():
+    """«Grazie» da solo in fondo: resta se è stato detto, si toglie se Whisper l'ha inventato."""
+    from trascrittore import transcribe as W
+
+    import numpy as np
+
+    whole = np.zeros(30 * W.SAMPLE_RATE, dtype=np.float32)
+    heard = []
+
+    class Fake(W.Transcriber):
+        last, tail, start = "Grazie.", "ci vediamo domani.", 29.0
+
+        def load(self, path):
+            return whole
+
+        def _whisper(self, audio, prompt=True):
+            if len(audio) < len(whole):
+                heard.append(round(len(audio) / W.SAMPLE_RATE, 1))
+                return {"text": self.tail}
+            return {"language": "it", "segments": [
+                {"start": 0, "end": self.start, "text": " Ciao Anna, ci vediamo domani."},
+                {"start": self.start, "end": self.start + 1, "text": " " + self.last}]}
+
+    def result(**kw):
+        heard.clear()
+        tr = Fake({})
+        for k, v in kw.items():
+            setattr(tr, k, v)
+        return tr.transcribe(Path("x"))
+    r = result()
+    assert r["text"] == "Ciao Anna, ci vediamo domani." and len(r["segments"]) == 1 and heard == [7.0, 12.0]
+    assert result(last="Grazie a tutti!")["text"] == "Ciao Anna, ci vediamo domani."
+    assert result(tail="ci vediamo domani, grazie.")["text"].endswith("Grazie.") and heard == [7.0]
+    assert result(last="Grazie, Carla.")["text"].endswith("Grazie, Carla.") and heard == []   # non è lui
+    assert result(last="Ciao!")["text"].endswith("Ciao!") and heard == []
+    result(start=4.0)
+    assert all(h < 30 for h in heard)                    # vocale corto: si riascolta comunque da un altro punto
+
+
+def test_whisper_gets_stuck():
+    """Whisper si inceppa e perde un pezzo: si riprova senza i nomi e resta la versione più completa."""
+    import numpy as np
+
+    from trascrittore import transcribe as W
+
+    rng = np.random.default_rng(1)
+    voice = rng.normal(0, 0.1, 20 * W.SAMPLE_RATE).astype(np.float32)
+    good = "Allora domani passo da Bruno, poi vado a prendere Carla alla stazione e ci vediamo tutti da Anna " \
+           "per cena, portate voi il dolce che io penso al vino e al pane."
+
+    def run(first, second, audio=voice):
+        asked = []
+
+        class Fake(W.Transcriber):
+            def load(self, path):
+                return audio
+
+            def _whisper(self, audio, prompt=True):
+                asked.append(prompt)
+                return {"language": "it", "segments": [
+                    {"start": a, "end": b, "text": t} for a, b, t in (first if prompt else second)]}
+        return Fake({}).transcribe(Path("x"))["text"], asked
+    whole = [(0, 20, good)]
+    assert W.spoken_words("ah " * 200) == 1 and W.spoken_words("no" + "o" * 300) == 0 and W.spoken_words(good) >= 28
+    assert run(whole, whole) == (good, [True])                               # tutto bene: una volta sola
+    assert run([(0, 20, "Ah " * 150)], whole) == (good, [True, False])       # giro di ripetizioni
+    assert run([(0, 20, "N" + "o" * 300)], whole) == (good, [True, False])
+    assert run([(0, 20, ".")], whole) == (good, [True, False])               # solo punteggiatura
+    assert run([(0, 4, "Allora domani passo da Bruno."), (15, 20, "per cena portate voi il dolce, ciao.")], whole)[0] == good
+    kept, asked = run([(0, 20, "Mamma mia mamma mia mamma mia")], [(0, 20, "Mamma mamma")])
+    assert kept.startswith("Mamma mia") and asked == [True, False]           # la riprova non è meglio
+    silence = np.zeros(20 * W.SAMPLE_RATE, dtype=np.float32)
+    assert run([(0, 20, "!")], whole, silence) == ("", [True])               # silenzio: niente da recuperare
+    assert run([(0, 20, "!")], [(0, 20, "Grazie a tutti.")]) == ("", [True, False])
 
 
 class _Telegram:

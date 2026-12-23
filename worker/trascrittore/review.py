@@ -20,10 +20,12 @@ import json
 import logging
 import os
 import re
+import signal
+import threading
 import time
 import difflib
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -72,6 +74,7 @@ REJECTED = "Revisione scartata: il testo di Claude era troppo diverso dal vocale
 SKIPPED = "Claude ha saltato questo vocale"
 DIRECT_PREFIX = "diretta-"   # id delle revisioni mandate subito: è nostro, l'API non lo conosce
 MAX_TRIES = 3                # quante volte si manda un vocale prima di lasciarlo con il testo di Whisper
+STOP_KEY = "review_stop"     # in meta: la revisione da fermare, chiesto con «review --cancel»
 
 SYSTEM = """\
 Rivedi le trascrizioni automatiche dei messaggi vocali di una chat di gruppo su Telegram, in \
@@ -285,8 +288,11 @@ def _add_usage(acc: dict, u) -> None:
 # ── Che cosa rivedere e come chiederlo ──────────────────────────────────────
 
 def configured(cfg: dict) -> bool:
-    """Il giro automatico manda in revisione i giorni nuovi."""
-    return bool(cfg["review"].get("enabled"))
+    """Il giro automatico manda in revisione i giorni nuovi. Se le impostazioni vengono dalla web-app
+    serve la chiave salvata lì, come dice la pagina: senza, non si passa all'accesso di «ant auth
+    login», che pagherebbe un altro account."""
+    rv = cfg["review"]
+    return bool(rv.get("enabled")) and not (rv.get("from_web") and not rv.get("api_key"))
 
 
 def _chat_id(conn) -> int:
@@ -460,14 +466,52 @@ def _output_tokens(notes: int, out_chars: int, tpc: float, opn: float, measured:
 
 
 def _ratios(conn, model: str) -> tuple[float, float, bool]:
-    """Token per carattere in entrata e token di risposta per vocale: misurati sui lotti già fatti
-    con quel modello, altrimenti valori di massima."""
+    """Token per carattere in entrata e token di risposta per vocale: misurati sulle revisioni già
+    fatte con quel modello, altrimenti valori di massima. In ogni riga caratteri e vocali sono solo
+    quelli a cui Claude ha risposto, come i token: una revisione interrotta non falsa la misura."""
     h = conn.execute("SELECT SUM(chars), SUM(input_tokens), SUM(notes), SUM(output_tokens) FROM review_batches "
                      "WHERE ended_at IS NOT NULL AND model = ? AND input_tokens > 0 AND created_at >= ?",
                      (model, TEXT_MODE_SINCE)).fetchone()
     if h and h[0] and h[1] and h[2]:
         return h[1] / h[0], h[3] / h[2], True
     return DEFAULT_TOKENS_PER_CHAR, DEFAULT_OUTPUT_PER_NOTE, False
+
+
+def _model_costs(conn, chars: int, notes: int, out_chars: int) -> dict:
+    """Quanto costerebbe con ciascuno dei modelli tra cui si sceglie nella pagina Impostazioni."""
+    try:
+        offered = [m["id"] for m in json.loads(D.meta_get(conn, "review_models") or "[]")]
+    except (json.JSONDecodeError, TypeError, KeyError):
+        offered = []
+    out = {}
+    for model in offered or list(PRICES):
+        if not price_for(model):
+            continue
+        tpc, opn, measured = _ratios(conn, model)
+        t_out = _output_tokens(notes, out_chars, tpc, opn, measured)
+        out[model] = round(cost_usd(model, {"in": int(chars * tpc), "out": t_out}) or 0, 2)
+    return out
+
+
+def left_behind(conn, cfg: dict) -> dict | None:
+    """I vocali dei giorni in cui la revisione automatica era spenta (o lo è ancora). Riaccendendola
+    non si mandano da soli, perché si pagano: la pagina dice quanti sono e quanto costano, e chiede."""
+    rv = cfg["review"]
+    first = rv.get("paused_from") or ("" if rv.get("enabled") else rv.get("since"))
+    if not first:
+        return None
+    last = None
+    if rv.get("enabled") and rv.get("since"):      # da «since» in poi ci pensa il giro automatico
+        last = (date.fromisoformat(rv["since"]) - timedelta(days=1)).isoformat()
+    try:
+        reqs = build_requests(conn, cfg, pending_days(conn, cfg, first, last))
+    except ReviewError:
+        return None
+    if not reqs:
+        return None
+    notes = sum(len(r["targets"]) for r in reqs)
+    return {"days": _n_days(reqs), "notes": notes,
+            "cost": _model_costs(conn, sum(r["chars"] for r in reqs), notes, sum(r["out_chars"] for r in reqs))}
 
 
 def month_costs(conn, cfg: dict) -> dict:
@@ -491,18 +535,7 @@ def month_costs(conn, cfg: dict) -> dict:
         chars += len(system) + len(prompt)
         notes += len(nmap)
         out_chars += sum(r[1] or 0 for r in rows)
-    out = {}
-    try:
-        offered = [m["id"] for m in json.loads(D.meta_get(conn, "review_models") or "[]")]
-    except (json.JSONDecodeError, TypeError, KeyError):
-        offered = []
-    for model in offered or list(PRICES):
-        if not price_for(model):
-            continue
-        tpc, opn, measured = _ratios(conn, model)
-        t_out = _output_tokens(notes, out_chars, tpc, opn, measured)
-        out[model] = round(cost_usd(model, {"in": int(chars * tpc), "out": t_out}) or 0, 2)
-    return out
+    return _model_costs(conn, chars, notes, out_chars)
 
 
 # ── Invio e raccolta ────────────────────────────────────────────────────────
@@ -573,6 +606,16 @@ def submit(conn, cfg: dict, days: list[str], *, client=None, model: str | None =
     return {"id": batch.id, "days": _n_days(reqs), "notes": notes, "model": model}
 
 
+def request_stop(conn) -> bool:
+    """Chiede alla revisione che gira in un altro processo di non mandare altre giornate."""
+    row = direct_open(conn)
+    if row is None:
+        return False
+    D.meta_set(conn, STOP_KEY, row["id"])
+    conn.commit()
+    return True
+
+
 def cancel(conn, cfg: dict, *, client=None) -> str | None:
     """Ferma il lotto in corso: quello già fatto si applica al prossimo giro, il resto torna da rivedere."""
     row = in_flight(conn)
@@ -624,10 +667,9 @@ def _outcome(tot: dict) -> str:
             + (f", {tot['retry']} da rimandare" if tot["retry"] else ""))
 
 
-def _apply_message(conn, chat_id: int, nmap: dict, msg, model: str, tot: dict, usage: dict) -> None:
+def _apply_message(conn, chat_id: int, nmap: dict, msg, model: str, tot: dict) -> None:
     """Applica la risposta di Claude per un giorno (dal lotto o da una richiesta diretta). Quello
     che non si può usare si rimanda al prossimo giro, fino a MAX_TRIES tentativi."""
-    _add_usage(usage, msg.usage)
     data, why = None, {"refusal": "Claude non ha voluto rivedere questo giorno",
                        "max_tokens": "La risposta di Claude è stata troncata",
                        "schema_enforcement_failed": "Risposta di Claude fuori formato"}.get(msg.stop_reason)
@@ -641,10 +683,43 @@ def _apply_message(conn, chat_id: int, nmap: dict, msg, model: str, tot: dict, u
         tot[k] += v
 
 
+class _Left(Exception):
+    """Risposta lasciata a metà: chi l'ha chiesta non vuole più aspettarla."""
+
+
+class _Stop:
+    """Ctrl-C mentre Claude rivede. La prima volta non parte più nessuna giornata e si aspettano
+    quelle già mandate, che si pagano comunque; la seconda si lasciano anche quelle."""
+
+    def __init__(self) -> None:
+        self.hits = 0
+        self.now = threading.Event()
+        self.old = None
+
+    def __enter__(self):
+        if threading.current_thread() is threading.main_thread():
+            self.old = signal.signal(signal.SIGINT, self._hit)
+        return self
+
+    def _hit(self, *_) -> None:
+        self.hits += 1
+        if self.hits > 1:
+            self.now.set()
+
+    def __exit__(self, *exc) -> bool:
+        if self.old is not None:
+            signal.signal(signal.SIGINT, self.old)
+        return False
+
+
 def review_now(conn, cfg: dict, days: list[str], *, client=None, model: str | None = None,
-               on_day=None) -> dict | None:
+               on_day=None, on_stop=None) -> dict | None:
     """Manda subito i giorni a Claude, WORKERS alla volta, e applica ogni risposta appena arriva.
-    None se non c'è niente da rivedere. «on_day(giorno, totali)» dopo ogni giornata."""
+    None se non c'è niente da rivedere. «on_day(giorno, totali)» dopo ogni giornata.
+
+    Si può fermare con Ctrl-C («stopped» = «tasto») o con «review --cancel» da un altro Terminale
+    («comando»): quello che non è partito torna da rivedere e non si paga. «on_stop(quante)» dice
+    quante giornate già mandate si stanno aspettando."""
     if in_flight(conn) is not None:
         raise ReviewError("C'è ancora un lotto della revisione in blocco in corso: si raccoglie prima quello.")
     recover_interrupted(conn)
@@ -658,69 +733,107 @@ def review_now(conn, cfg: dict, days: list[str], *, client=None, model: str | No
     rid = DIRECT_PREFIX + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
     notes = sum(len(r["targets"]) for r in reqs)
     conn.execute("INSERT INTO review_batches (id, model, created_at, days, notes, chars, targets) "
-                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                 (rid, model, D.now_iso(), _n_days(reqs), notes, sum(r["chars"] for r in reqs),
-                  json.dumps({r["custom_id"]: r["targets"] for r in reqs})))
+                 "VALUES (?, ?, ?, 0, 0, 0, ?)",
+                 (rid, model, D.now_iso(), json.dumps({r["custom_id"]: r["targets"] for r in reqs})))
     _queue(conn, chat_id, reqs)
     conn.commit()
-    log.info("Revisione: mandati a %s %d giorni (%d vocali)", model, _n_days(reqs), notes)
-
-    def call(r):
-        with client.messages.stream(**r["params"]) as stream:
-            return stream.get_final_message()
+    log.info("Revisione: %d giorni (%d vocali) per %s", _n_days(reqs), notes, model)
 
     tot = _totals()
     usage = {"in": 0, "out": 0, "cache_w": 0, "cache_r": 0}
+    answered: list[dict] = []     # richieste con una risposta: sono quelle che si pagano
     fatal = None                  # chiave, credito, accesso: inutile continuare
-    try:
-        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-            futs = {ex.submit(call, r): r for r in reqs}
-            for f in as_completed(futs):
-                if f.cancelled():
-                    continue
-                r = futs[f]
-                ids = list(r["targets"].values())
-                try:
-                    msg = f.result()
-                except (TypeError, sdk.AnthropicError) as exc:
-                    tot["retry"] += _requeue(conn, chat_id, ids)       # si riprova al prossimo giro
-                    if not isinstance(exc, (sdk.RateLimitError, sdk.APIConnectionError, sdk.InternalServerError)):
-                        fatal = fatal or exc
-                        for other in futs:
-                            other.cancel()
-                    conn.commit()
-                    continue
-                except Exception:  # noqa: BLE001 — errore mai visto: conta come tentativo, le altre giornate vanno avanti
-                    log.exception("Richiesta a Claude per il %s non riuscita", r["day"])
-                    for k, v in _retry_or_fail(conn, chat_id, ids, "Richiesta a Claude non riuscita").items():
-                        tot[k] += v
-                    conn.commit()
-                    continue
-                before = dict(tot)
-                try:
-                    _apply_message(conn, chat_id, r["targets"], msg, model, tot, usage)
-                except Exception:  # noqa: BLE001 — una risposta strana non ferma le altre giornate
-                    log.exception("Risposta di Claude per il %s non applicata", r["day"])
-                    conn.rollback()
-                    tot.update(before)
-                    for k, v in _retry_or_fail(conn, chat_id, ids, "Risposta di Claude non applicabile").items():
-                        tot[k] += v
-                conn.commit()
-                if on_day:
-                    on_day(r["day"], tot)
-    finally:
-        for r in reqs:            # giornate mai partite (fermate da un errore o da Ctrl-C)
-            tot["retry"] += _requeue(conn, chat_id, list(r["targets"].values()))
+    stopped = None                # fermata da chi la usa: «tasto» o «comando»
+    left = 0                      # giornate già mandate e lasciate a metà
+
+    def record(ended: bool = False) -> float | None:
+        """Il conto di quello che Claude ha già risposto, a ogni giornata: resta giusto anche se il
+        programma si chiude di colpo, e le stime si basano solo su queste richieste."""
         cost = cost_usd(model, usage)
-        conn.execute("UPDATE review_batches SET ended_at = ?, input_tokens = ?, output_tokens = ?, cost_usd = ?, "
-                     "outcome = ? WHERE id = ?",
-                     (D.now_iso(), usage["in"] + usage["cache_w"] + usage["cache_r"], usage["out"], cost or 0.0,
-                      _outcome(tot), rid))
+        text = _outcome(tot) + (f"; fermata, {left} giornate lasciate a metà (il loro costo non è nel conto)" if left
+                                else "; fermata" if stopped else "")
+        conn.execute("UPDATE review_batches SET days = ?, notes = ?, chars = ?, input_tokens = ?, output_tokens = ?, "
+                     "cost_usd = ?, outcome = ?, ended_at = ? WHERE id = ?",
+                     (_n_days(answered), sum(len(r["targets"]) for r in answered), sum(r["chars"] for r in answered),
+                      usage["in"] + usage["cache_w"] + usage["cache_r"], usage["out"], cost or 0.0, text,
+                      D.now_iso() if ended else None, rid))
         conn.commit()
+        return cost
+
+    with _Stop() as stop:
+        def call(r):
+            with client.messages.stream(**r["params"]) as stream:
+                for _ in stream:                 # a ogni pezzo della risposta si può ancora smettere
+                    if stop.now.is_set():
+                        raise _Left
+                return stream.get_final_message()
+
+        ex = ThreadPoolExecutor(max_workers=WORKERS)
+        futs = {ex.submit(call, r): r for r in reqs}
+        todo = set(futs)
+
+        def halt() -> None:                      # quelle già partite finiscono, le altre non partono
+            for f in list(todo):
+                if f.cancel():
+                    todo.discard(f)
+
+        try:
+            while todo:
+                ready, rest = wait(todo, timeout=0.5, return_when=FIRST_COMPLETED)
+                todo.intersection_update(rest)
+                for f in ready:
+                    r = futs[f]
+                    ids = list(r["targets"].values())
+                    try:
+                        msg = f.result()
+                    except _Left:
+                        left += 1                # torna da rivedere qui sotto, senza contare il tentativo
+                        continue
+                    except (TypeError, sdk.AnthropicError) as exc:
+                        tot["retry"] += _requeue(conn, chat_id, ids)       # si riprova al prossimo giro
+                        if not isinstance(exc, (sdk.RateLimitError, sdk.APIConnectionError, sdk.InternalServerError)):
+                            fatal = fatal or exc
+                            halt()
+                        conn.commit()
+                        continue
+                    except Exception:  # noqa: BLE001 — errore mai visto: conta come tentativo, le altre giornate vanno avanti
+                        log.exception("Richiesta a Claude per il %s non riuscita", r["day"])
+                        for k, v in _retry_or_fail(conn, chat_id, ids, "Richiesta a Claude non riuscita").items():
+                            tot[k] += v
+                        conn.commit()
+                        continue
+                    before = dict(tot)
+                    answered.append(r)
+                    _add_usage(usage, msg.usage)
+                    try:
+                        _apply_message(conn, chat_id, r["targets"], msg, model, tot)
+                    except Exception:  # noqa: BLE001 — una risposta strana non ferma le altre giornate
+                        log.exception("Risposta di Claude per il %s non applicata", r["day"])
+                        conn.rollback()
+                        tot.update(before)
+                        for k, v in _retry_or_fail(conn, chat_id, ids, "Risposta di Claude non applicabile").items():
+                            tot[k] += v
+                    record()
+                    if on_day:
+                        on_day(r["day"], tot)
+                if stopped is None and (stop.hits or D.meta_get(conn, STOP_KEY) == rid):
+                    stopped = "tasto" if stop.hits else "comando"
+                    halt()
+                    log.info("Revisione: fermata, %d giornate già mandate", len(todo))
+                    if on_stop:
+                        on_stop(len(todo))
+        finally:
+            stop.now.set()                       # un errore del programma: niente resta acceso a spendere
+            ex.shutdown(wait=True, cancel_futures=True)
+            for r in reqs:                       # giornate mai partite o lasciate a metà
+                tot["retry"] += _requeue(conn, chat_id, list(r["targets"].values()))
+            D.meta_set(conn, STOP_KEY, None)
+            cost = record(ended=True)
     log.info("Revisione: finita — %s, costo %s", _outcome(tot), f"{cost:.2f} $" if cost is not None else "non stimato")
     if fatal is not None and not tot["done"]:
         raise _api_error(fatal) from fatal
-    return {"ended": True, "id": rid, "model": model, "cost": cost, "usage": usage, "days": _n_days(reqs), **tot}
+    return {"ended": True, "id": rid, "model": model, "cost": cost, "usage": usage, "days": _n_days(answered),
+            "stopped": stopped, "left": left, **tot}
 
 
 def _retry_or_fail(conn, chat_id: int, ids, why: str) -> dict:
@@ -794,7 +907,8 @@ def apply_results(conn, batch_id: str, results) -> dict:
             ids = list(nmap.values())
             kind = res.result.type
             if kind == "succeeded":
-                _apply_message(conn, chat_id, nmap, res.result.message, row["model"], tot, usage)
+                _add_usage(usage, res.result.message.usage)
+                _apply_message(conn, chat_id, nmap, res.result.message, row["model"], tot)
             elif kind == "errored":
                 inner = getattr(getattr(res.result, "error", None), "error", None)
                 if "invalid_request" in str(getattr(inner, "type", "") or ""):

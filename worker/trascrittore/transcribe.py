@@ -19,6 +19,8 @@ from . import db as D
 
 log = logging.getLogger("trascrittore.whisper")
 
+SAMPLE_RATE = 16000             # quello che vuole Whisper
+
 # Frasi che Whisper «inventa» sul silenzio o sul rumore di fondo (le ha imparate dai
 # sottotitoli dei video). Si scarta un segmento solo se è interamente una di queste.
 _HALLUCINATION = re.compile(
@@ -32,6 +34,20 @@ _HALLUCINATION = re.compile(
 )
 
 
+# «Grazie» (o «Grazie a tutti») da solo in fondo al vocale: Whisper lo inventa quando gli resta da
+# sentire solo un pezzetto di audio. Però si dice anche davvero, quindi prima di toglierlo si
+# riascolta la coda insieme a quello che viene prima: se è stato detto, esce anche così.
+_THANKS = r"grazie(?: mille| a tutti)?"
+_LONE_THANKS = re.compile(rf"\W*{_THANKS}\W*", re.IGNORECASE)
+_ENDS_WITH_THANKS = re.compile(rf"\b{_THANKS}\W*$", re.IGNORECASE)
+RELISTEN = (6.0, 11.0)          # da quanti secondi prima si riascolta
+
+# Ogni tanto Whisper si inceppa: ripete una parola per mezzo minuto, o scrive solo «.», e il resto
+# del vocale si perde. Un tratto così lungo con la voce ma quasi senza parole è sospetto.
+STUCK_SECS = 5.0
+STUCK_WORDS = 0.8               # parole al secondo; parlando se ne dicono da 2 a 4
+
+
 class WhisperBroken(RuntimeError):
     """Whisper non funziona per nessun file (ffmpeg o modello mancante, GPU): non è colpa dei vocali,
     che restano in coda senza consumare tentativi."""
@@ -41,7 +57,7 @@ def clean_segments(segments: list[dict]) -> list[dict]:
     out: list[dict] = []
     for seg in segments:
         text = re.sub(r"\s+", " ", (seg.get("text") or "")).strip()
-        if not text or _HALLUCINATION.match(text):
+        if not re.search(r"\w", text) or _HALLUCINATION.match(text):      # solo punteggiatura: niente
             continue
         # ripetizioni a ciclo (stesso segmento 3+ volte di fila): se ne tiene uno
         if len(out) >= 2 and out[-1]["text"] == text and out[-2]["text"] == text:
@@ -49,6 +65,36 @@ def clean_segments(segments: list[dict]) -> list[dict]:
         out.append({"start": round(float(seg.get("start", 0)), 2),
                     "end": round(float(seg.get("end", 0)), 2), "text": text})
     return out
+
+
+def spoken_words(text: str) -> int:
+    """Quante parole ci sono, senza contare i giri in cui Whisper si inceppa («ah ah ah ah…»)."""
+    words = re.findall(r"\w+", text.lower())
+    return sum(1 for i, w in enumerate(words) if len(w) <= 30 and w not in words[max(0, i - 4):i])
+
+
+def lost_speech(audio, segments: list[dict]) -> float:
+    """Secondi in cui si sente la voce ma nella trascrizione non c'è quasi niente."""
+    import numpy as np
+
+    x = np.asarray(audio, dtype=np.float32)
+    step = SAMPLE_RATE // 20                                       # finestre da 50 ms
+    n = len(x) // step
+    if n < 20:
+        return 0.0
+    level = np.sqrt((x[:n * step].reshape(n, step) ** 2).mean(axis=1))
+    voice = level > max(0.25 * float(np.percentile(level, 80)), 0.003)
+    end = len(x) / SAMPLE_RATE
+    spans, prev = [], 0.0
+    for s in segments:
+        a, b = min(s["start"], end), min(s["end"], end)
+        spans.append((prev, a, 0))
+        spans.append((a, b, spoken_words(s["text"])))
+        prev = max(prev, b)
+    spans.append((prev, end, 0))
+    long = STUCK_SECS if segments else 1.0
+    return sum(float(voice[int(a * 20):int(b * 20)].sum()) / 20 for a, b, words in spans
+               if b - a >= long and words / (b - a) < STUCK_WORDS)
 
 
 class Transcriber:
@@ -72,18 +118,53 @@ class Transcriber:
             self._model_dir = snapshot_download(self.model_ref)
         return self._model_dir
 
-    def transcribe(self, path: Path) -> dict:
+    def _whisper(self, audio, prompt: bool = True) -> dict:
         import mlx_whisper  # import lento: solo quando serve davvero
 
-        result = mlx_whisper.transcribe(
-            str(path),
+        return mlx_whisper.transcribe(
+            audio,
             path_or_hf_repo=self.model_dir(),
             language=self.cfg.get("language") or None,
-            initial_prompt=self.cfg.get("initial_prompt") or None,
+            initial_prompt=(self.cfg.get("initial_prompt") or None) if prompt else None,
             condition_on_previous_text=False,   # evita che un errore si propaghi a cascata
             verbose=None,
         )
-        segments = clean_segments(result.get("segments") or [])
+
+    def load(self, path: Path):
+        from mlx_whisper.audio import load_audio
+
+        return load_audio(str(path))
+
+    def said_thanks(self, audio, start: float) -> bool:
+        """Il «Grazie» che comincia a «start» è stato detto davvero? Si riascolta la coda del vocale."""
+        for back in RELISTEN:
+            t0 = start - back if start > back else start / 2
+            if _ENDS_WITH_THANKS.search(self._whisper(audio[int(t0 * SAMPLE_RATE):]).get("text") or ""):
+                return True
+        return False
+
+    def _again(self, audio, segments: list[dict]) -> list[dict]:
+        """Se Whisper si è inceppato riprova senza il suggerimento dei nomi, che a volte ne è la causa,
+        e tiene la trascrizione più completa."""
+        lost = lost_speech(audio, segments)
+        if lost < (STUCK_SECS / 2 if segments else 1.0):
+            return segments
+        other = clean_segments(self._whisper(audio, prompt=False).get("segments") or [])
+        text, new = (" ".join(s["text"] for s in x) for x in (segments, other))
+        if spoken_words(new) <= spoken_words(text) or lost_speech(audio, other) >= lost \
+                or (_LONE_THANKS.fullmatch(new) and not segments):
+            return segments
+        log.info("Whisper si era inceppato: trascrizione rifatta (da %d a %d parole)", spoken_words(text),
+                 spoken_words(new))
+        return other
+
+    def transcribe(self, path: Path) -> dict:
+        audio = self.load(path)
+        result = self._whisper(audio)
+        segments = self._again(audio, clean_segments(result.get("segments") or []))
+        while len(segments) > 1 and _LONE_THANKS.fullmatch(segments[-1]["text"]) \
+                and not self.said_thanks(audio, segments[-1]["start"]):
+            segments.pop()
         text = " ".join(s["text"] for s in segments).strip()
         return {"text": text, "language": result.get("language"), "segments": segments}
 

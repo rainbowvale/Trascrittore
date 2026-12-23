@@ -4,6 +4,7 @@ declare(strict_types=1);
 require __DIR__ . '/../lib/app.php';
 require __DIR__ . '/../lib/settings.php';
 tr_api_start();
+tr_settings_seal();
 
 function tr_settings_reply(): never {
     $db = tr_db();

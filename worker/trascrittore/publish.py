@@ -128,6 +128,7 @@ def build(conn: sqlite3.Connection, cfg: dict, out: Path = C.PUBLISH_PATH) -> di
 
         totals = D.counts(conn)
         from . import review as R
+        from . import web_settings as W
         rc = R.counts(conn)
         meta = {
             "chat_title": D.meta_get(conn, "chat_title") or cfg["telegram"].get("chat_title") or "",
@@ -148,7 +149,8 @@ def build(conn: sqlite3.Connection, cfg: dict, out: Path = C.PUBLISH_PATH) -> di
             "review": json.dumps({**{k: rc[k] for k in ("transcribed", "done", "changed", "fixes", "doubts", "queued",
                                                          "failed")},
                                   "cost_usd": round(rc["cost_usd"] or 0, 4),
-                                  "month_cost": R.month_costs(conn, cfg)}),
+                                  "month_cost": R.month_costs(conn, cfg),
+                                  "left_behind": R.left_behind(conn, W.remembered(conn, cfg))}),
             "review_error": D.meta_get(conn, "review_error"),
         }
         ex.executemany("INSERT INTO meta(k, v) VALUES (?, ?)", list(meta.items()))
