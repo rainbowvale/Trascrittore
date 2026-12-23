@@ -69,6 +69,9 @@ OUTPUT_TEXT_FACTOR = 1.1              # il testo rivisto è lungo più o meno co
 TEXT_MODE_SINCE = "2026-12-06T17:00:00+00:00"   # lotti mandati con le regole del testo scorrevole
 MODE = "profonda"            # regole attuali (v0.6.2); NULL = solo parole, «testo» = scorrevole (v0.6.0)
 REJECTED = "Revisione scartata: il testo di Claude era troppo diverso dal vocale"
+SKIPPED = "Claude ha saltato questo vocale"
+DIRECT_PREFIX = "diretta-"   # id delle revisioni mandate subito: è nostro, l'API non lo conosce
+MAX_TRIES = 3                # quante volte si manda un vocale prima di lasciarlo con il testo di Whisper
 
 SYSTEM = """\
 Rivedi le trascrizioni automatiche dei messaggi vocali di una chat di gruppo su Telegram, in \
@@ -183,6 +186,8 @@ def make_client(cfg: dict):
 def _api_error(exc: Exception) -> ReviewError:
     sdk = _sdk()
     text = str(exc)
+    if isinstance(exc, sdk.AnthropicError) and not isinstance(exc, sdk.APIError):    # accesso di «ant» scaduto
+        return ReviewError(f"Accesso a Claude scaduto o non leggibile: rifai «ant auth login». ({text[:200]})")
     if isinstance(exc, TypeError):            # nessuna credenziale trovata
         return ReviewError(NOT_CONNECTED if "authentication" in text.lower() else f"Revisione non riuscita: {exc}")
     if isinstance(exc, sdk.AuthenticationError):
@@ -211,7 +216,7 @@ def check_access(cfg: dict, client=None) -> str:
     except sdk.NotFoundError as exc:
         raise ReviewError(f"Il modello «{cfg['review']['model']}» non esiste o non è disponibile "
                           "per questo account.") from exc
-    except (TypeError, sdk.APIError) as exc:
+    except (TypeError, sdk.AnthropicError) as exc:
         raise _api_error(exc) from exc
     return getattr(info, "display_name", None) or cfg["review"]["model"]
 
@@ -238,7 +243,7 @@ def list_models(cfg: dict, client=None) -> list[dict]:
             created = getattr(m, "created_at", None)
             out.append({"id": mid, "name": getattr(m, "display_name", None) or mid,
                         "created_at": created.isoformat() if hasattr(created, "isoformat") else str(created or "")})
-    except (TypeError, sdk.APIError) as exc:
+    except (TypeError, sdk.AnthropicError) as exc:
         raise _api_error(exc) from exc
     out.sort(key=lambda m: m["created_at"], reverse=True)
     return out
@@ -403,23 +408,35 @@ def request_params(cfg: dict, system: str, prompt: str, model: str | None = None
 
 
 def build_requests(conn, cfg: dict, days: list[str], model: str | None = None) -> list[dict]:
-    """Una richiesta per giorno, con i vocali di quel giorno ancora da rivedere."""
+    """Una richiesta per giorno, con i vocali di quel giorno ancora da rivedere.
+
+    Se un tentativo è già andato male (risposta troncata, rifiutata o fuori formato) i vocali si
+    dividono in due richieste, al terzo in quattro: il contesto resta tutta la giornata, ma la
+    risposta è più corta e un vocale difficile non trascina con sé gli altri."""
     chat_id = _chat_id(conn)
     names = _names(conn, cfg)
     system = system_prompt(cfg)
     out = []
     for day in days:
         rows = conn.execute(
-            "SELECT id, length(transcript) FROM messages WHERE chat_id = ? AND day = ? AND transcript_status = 'done' "
-            "AND review_status IS NULL", (chat_id, day)).fetchall()
+            "SELECT id, length(transcript), COALESCE(review_attempts, 0) FROM messages WHERE chat_id = ? AND day = ? "
+            "AND transcript_status = 'done' AND review_status IS NULL ORDER BY ts, id", (chat_id, day)).fetchall()
         if not rows:
             continue
-        prompt, nmap = day_prompt(conn, chat_id, day, {r[0] for r in rows}, names)
-        if nmap:
-            out.append({"custom_id": ID_PREFIX + day, "params": request_params(cfg, system, prompt, model),
-                        "targets": nmap, "chars": len(system) + len(prompt),
-                        "out_chars": sum(r[1] or 0 for r in rows)})
+        size = max(1, -(-len(rows) // 2 ** min(max(r[2] for r in rows), MAX_TRIES - 1)))
+        for i in range(0, len(rows), size):
+            part = rows[i:i + size]
+            prompt, nmap = day_prompt(conn, chat_id, day, {r[0] for r in part}, names)
+            if nmap:
+                out.append({"custom_id": ID_PREFIX + day + (f"-{i // size + 1}" if len(rows) > size else ""),
+                            "day": day, "params": request_params(cfg, system, prompt, model),
+                            "targets": nmap, "chars": len(system) + len(prompt),
+                            "out_chars": sum(r[1] or 0 for r in part)})
     return out
+
+
+def _n_days(reqs: list[dict]) -> int:
+    return len({r["day"] for r in reqs})
 
 
 def estimate(conn, cfg: dict, days: list[str], model: str | None = None) -> dict:
@@ -430,7 +447,7 @@ def estimate(conn, cfg: dict, days: list[str], model: str | None = None) -> dict
     notes = sum(len(r["targets"]) for r in reqs)
     tpc, opn, measured = _ratios(conn, model)
     t_in, t_out = int(chars * tpc), _output_tokens(notes, sum(r["out_chars"] for r in reqs), tpc, opn, measured)
-    return {"days": len(reqs), "notes": notes, "input_tokens": t_in, "output_tokens": t_out, "model": model,
+    return {"days": _n_days(reqs), "notes": notes, "input_tokens": t_in, "output_tokens": t_out, "model": model,
             "cost": cost_usd(model, {"in": t_in, "out": t_out}), "measured": measured}
 
 
@@ -491,7 +508,40 @@ def month_costs(conn, cfg: dict) -> dict:
 # ── Invio e raccolta ────────────────────────────────────────────────────────
 
 def in_flight(conn):
-    return conn.execute("SELECT * FROM review_batches WHERE ended_at IS NULL ORDER BY created_at LIMIT 1").fetchone()
+    """Il lotto in blocco ancora in corso presso l'API (fino alla v0.6). Le revisioni dirette no:
+    vivono solo dentro il processo che le ha mandate (vedi direct_open)."""
+    return conn.execute("SELECT * FROM review_batches WHERE ended_at IS NULL AND id NOT LIKE ? "
+                        "ORDER BY created_at LIMIT 1", (DIRECT_PREFIX + "%",)).fetchone()
+
+
+def direct_open(conn):
+    """La revisione diretta non ancora chiusa: sta girando adesso, oppure si è interrotta a metà."""
+    return conn.execute("SELECT * FROM review_batches WHERE ended_at IS NULL AND id LIKE ? "
+                        "ORDER BY created_at LIMIT 1", (DIRECT_PREFIX + "%",)).fetchone()
+
+
+def recover_interrupted(conn) -> int:
+    """Chiude le revisioni dirette rimaste a metà (Mac spento, programma chiuso) e rimette da
+    rivedere i loro vocali. Va chiamata con il lucchetto del giro: se ce l'abbiamo noi, nessun altro
+    processo sta aspettando quelle risposte. Torna quanti vocali sono tornati da rivedere."""
+    back = 0
+    while (row := direct_open(conn)) is not None:
+        ids = [mid for nmap in json.loads(row["targets"]).values() for mid in nmap.values()]
+        n = _requeue(conn, _chat_id(conn), ids, refund=False)
+        conn.execute("UPDATE review_batches SET ended_at = ?, outcome = ? WHERE id = ?",
+                     (D.now_iso(), f"interrotta a metà, {n} vocali da rimandare", row["id"]))
+        conn.commit()
+        log.warning("Revisione del %s interrotta a metà: %d vocali tornano da rivedere", row["created_at"][:16], n)
+        back += n
+    return back
+
+
+def _queue(conn, chat_id: int, reqs: list[dict]) -> None:
+    """Segna i vocali come mandati. Il tentativo si conta adesso: se qualcosa va storto in un modo
+    imprevisto, lo stesso giorno non può ripartire (e costare) all'infinito."""
+    conn.executemany("UPDATE messages SET review_status = 'queued', review_error = NULL, "
+                     "review_attempts = COALESCE(review_attempts, 0) + 1 WHERE chat_id = ? AND id = ?",
+                     [(chat_id, mid) for r in reqs for mid in r["targets"].values()])
 
 
 def submit(conn, cfg: dict, days: list[str], *, client=None, model: str | None = None) -> dict | None:
@@ -508,21 +558,19 @@ def submit(conn, cfg: dict, days: list[str], *, client=None, model: str | None =
     try:
         batch = client.messages.batches.create(
             requests=[{"custom_id": r["custom_id"], "params": r["params"]} for r in reqs])
-    except (TypeError, sdk.APIError) as exc:
+    except (TypeError, sdk.AnthropicError) as exc:
         raise _api_error(exc) from exc
     chat_id = _chat_id(conn)
     notes = sum(len(r["targets"]) for r in reqs)
     chars = sum(r["chars"] for r in reqs)
     conn.execute("INSERT INTO review_batches (id, model, created_at, days, notes, chars, targets) "
                  "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                 (batch.id, model, D.now_iso(), len(reqs), notes, chars,
+                 (batch.id, model, D.now_iso(), _n_days(reqs), notes, chars,
                   json.dumps({r["custom_id"]: r["targets"] for r in reqs})))
-    conn.executemany("UPDATE messages SET review_status = 'queued', review_error = NULL "
-                     "WHERE chat_id = ? AND id = ?",
-                     [(chat_id, mid) for r in reqs for mid in r["targets"].values()])
+    _queue(conn, chat_id, reqs)
     conn.commit()
-    log.info("Revisione: mandati a %s %d giorni (%d vocali), lotto %s", model, len(reqs), notes, batch.id)
-    return {"id": batch.id, "days": len(reqs), "notes": notes, "model": model}
+    log.info("Revisione: mandati a %s %d giorni (%d vocali), lotto %s", model, _n_days(reqs), notes, batch.id)
+    return {"id": batch.id, "days": _n_days(reqs), "notes": notes, "model": model}
 
 
 def cancel(conn, cfg: dict, *, client=None) -> str | None:
@@ -534,7 +582,7 @@ def cancel(conn, cfg: dict, *, client=None) -> str | None:
     client = client or make_client(cfg)
     try:
         client.messages.batches.cancel(row["id"])
-    except (TypeError, sdk.APIError) as exc:
+    except (TypeError, sdk.AnthropicError) as exc:
         raise _api_error(exc) from exc
     return row["id"]
 
@@ -560,7 +608,7 @@ def collect(conn, cfg: dict, *, client=None, wait: bool = False, on_wait=None, p
         results = list(client.messages.batches.results(row["id"]))
     except sdk.NotFoundError:
         results = []          # lotto sparito (scaduto o di un altro account): tutto torna da rivedere
-    except (TypeError, sdk.APIError) as exc:
+    except (TypeError, sdk.AnthropicError) as exc:
         raise _api_error(exc) from exc
     return apply_results(conn, row["id"], results)
 
@@ -577,20 +625,20 @@ def _outcome(tot: dict) -> str:
 
 
 def _apply_message(conn, chat_id: int, nmap: dict, msg, model: str, tot: dict, usage: dict) -> None:
-    """Applica la risposta di Claude per un giorno (dal lotto o da una richiesta diretta)."""
-    ids = list(nmap.values())
+    """Applica la risposta di Claude per un giorno (dal lotto o da una richiesta diretta). Quello
+    che non si può usare si rimanda al prossimo giro, fino a MAX_TRIES tentativi."""
     _add_usage(usage, msg.usage)
-    if msg.stop_reason == "refusal":
-        tot["failed"] += _set_failed(conn, chat_id, ids, "Claude non ha voluto rivedere questo giorno")
-    elif msg.stop_reason == "max_tokens":
-        tot["failed"] += _set_failed(conn, chat_id, ids, "La risposta di Claude è stata troncata")
-    elif msg.stop_reason == "schema_enforcement_failed":     # modelli 5.6 e successivi: va ripetuta
-        tot["failed"] += _set_failed(conn, chat_id, ids, "Risposta di Claude fuori formato")
-    elif (data := _parse(msg)) is None:
-        tot["failed"] += _set_failed(conn, chat_id, ids, "Risposta di Claude illeggibile")
+    data, why = None, {"refusal": "Claude non ha voluto rivedere questo giorno",
+                       "max_tokens": "La risposta di Claude è stata troncata",
+                       "schema_enforcement_failed": "Risposta di Claude fuori formato"}.get(msg.stop_reason)
+    if why is None and (data := _parse(msg)) is None:
+        why = "Risposta di Claude illeggibile"
+    if why is not None:
+        res = _retry_or_fail(conn, chat_id, nmap.values(), why)
     else:
-        for k, v in apply_day(conn, chat_id, nmap, data, model).items():
-            tot[k] += v
+        res = apply_day(conn, chat_id, nmap, data, model)
+    for k, v in res.items():
+        tot[k] += v
 
 
 def review_now(conn, cfg: dict, days: list[str], *, client=None, model: str | None = None,
@@ -599,6 +647,7 @@ def review_now(conn, cfg: dict, days: list[str], *, client=None, model: str | No
     None se non c'è niente da rivedere. «on_day(giorno, totali)» dopo ogni giornata."""
     if in_flight(conn) is not None:
         raise ReviewError("C'è ancora un lotto della revisione in blocco in corso: si raccoglie prima quello.")
+    recover_interrupted(conn)
     reqs = build_requests(conn, cfg, days, model)
     if not reqs:
         return None
@@ -606,17 +655,15 @@ def review_now(conn, cfg: dict, days: list[str], *, client=None, model: str | No
     client = client or make_client(cfg)
     model = reqs[0]["params"]["model"]
     chat_id = _chat_id(conn)
-    rid = "diretta-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+    rid = DIRECT_PREFIX + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
     notes = sum(len(r["targets"]) for r in reqs)
     conn.execute("INSERT INTO review_batches (id, model, created_at, days, notes, chars, targets) "
                  "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                 (rid, model, D.now_iso(), len(reqs), notes, sum(r["chars"] for r in reqs),
+                 (rid, model, D.now_iso(), _n_days(reqs), notes, sum(r["chars"] for r in reqs),
                   json.dumps({r["custom_id"]: r["targets"] for r in reqs})))
-    conn.executemany("UPDATE messages SET review_status = 'queued', review_error = NULL "
-                     "WHERE chat_id = ? AND id = ?",
-                     [(chat_id, mid) for r in reqs for mid in r["targets"].values()])
+    _queue(conn, chat_id, reqs)
     conn.commit()
-    log.info("Revisione: mandati a %s %d giorni (%d vocali)", model, len(reqs), notes)
+    log.info("Revisione: mandati a %s %d giorni (%d vocali)", model, _n_days(reqs), notes)
 
     def call(r):
         with client.messages.stream(**r["params"]) as stream:
@@ -635,7 +682,7 @@ def review_now(conn, cfg: dict, days: list[str], *, client=None, model: str | No
                 ids = list(r["targets"].values())
                 try:
                     msg = f.result()
-                except (TypeError, sdk.APIError) as exc:
+                except (TypeError, sdk.AnthropicError) as exc:
                     tot["retry"] += _requeue(conn, chat_id, ids)       # si riprova al prossimo giro
                     if not isinstance(exc, (sdk.RateLimitError, sdk.APIConnectionError, sdk.InternalServerError)):
                         fatal = fatal or exc
@@ -643,14 +690,27 @@ def review_now(conn, cfg: dict, days: list[str], *, client=None, model: str | No
                             other.cancel()
                     conn.commit()
                     continue
-                _apply_message(conn, chat_id, r["targets"], msg, model, tot, usage)
+                except Exception:  # noqa: BLE001 — errore mai visto: conta come tentativo, le altre giornate vanno avanti
+                    log.exception("Richiesta a Claude per il %s non riuscita", r["day"])
+                    for k, v in _retry_or_fail(conn, chat_id, ids, "Richiesta a Claude non riuscita").items():
+                        tot[k] += v
+                    conn.commit()
+                    continue
+                before = dict(tot)
+                try:
+                    _apply_message(conn, chat_id, r["targets"], msg, model, tot, usage)
+                except Exception:  # noqa: BLE001 — una risposta strana non ferma le altre giornate
+                    log.exception("Risposta di Claude per il %s non applicata", r["day"])
+                    conn.rollback()
+                    tot.update(before)
+                    for k, v in _retry_or_fail(conn, chat_id, ids, "Risposta di Claude non applicabile").items():
+                        tot[k] += v
                 conn.commit()
                 if on_day:
-                    on_day(r["custom_id"][len(ID_PREFIX):], tot)
+                    on_day(r["day"], tot)
     finally:
         for r in reqs:            # giornate mai partite (fermate da un errore o da Ctrl-C)
             tot["retry"] += _requeue(conn, chat_id, list(r["targets"].values()))
-        tot["failed"] += tot["rejected"]
         cost = cost_usd(model, usage)
         conn.execute("UPDATE review_batches SET ended_at = ?, input_tokens = ?, output_tokens = ?, cost_usd = ?, "
                      "outcome = ? WHERE id = ?",
@@ -660,18 +720,40 @@ def review_now(conn, cfg: dict, days: list[str], *, client=None, model: str | No
     log.info("Revisione: finita — %s, costo %s", _outcome(tot), f"{cost:.2f} $" if cost is not None else "non stimato")
     if fatal is not None and not tot["done"]:
         raise _api_error(fatal) from fatal
-    return {"ended": True, "id": rid, "model": model, "cost": cost, "usage": usage, "days": len(reqs), **tot}
+    return {"ended": True, "id": rid, "model": model, "cost": cost, "usage": usage, "days": _n_days(reqs), **tot}
 
 
-def _set_failed(conn, chat_id: int, ids: list, why: str) -> int:
-    return sum(conn.execute("UPDATE messages SET review_status = 'failed', review_error = ? "
-                            "WHERE chat_id = ? AND id = ? AND review_status = 'queued'",
-                            (why, chat_id, mid)).rowcount for mid in ids)
+def _retry_or_fail(conn, chat_id: int, ids, why: str) -> dict:
+    """Vocali che Claude non ha rivisto (giornata rifiutata o troncata, vocale saltato, testo troppo
+    diverso): tornano da rivedere e si rimandano al prossimo giro. Al terzo tentativo restano con il
+    testo di Whisper e risultano non riusciti."""
+    out = {"failed": 0, "retry": 0}
+    for mid in ids:
+        r = conn.execute("SELECT review_status, review_attempts FROM messages WHERE chat_id = ? AND id = ?",
+                         (chat_id, mid)).fetchone()
+        if r is None or r["review_status"] != "queued":
+            continue
+        final = (r["review_attempts"] or 0) >= MAX_TRIES
+        conn.execute("UPDATE messages SET review_status = ?, review_error = ? WHERE chat_id = ? AND id = ?",
+                     ("failed" if final else None, why, chat_id, mid))
+        out["failed" if final else "retry"] += 1
+    return out
 
 
-def _requeue(conn, chat_id: int, ids: list) -> int:
-    return sum(conn.execute("UPDATE messages SET review_status = NULL WHERE chat_id = ? AND id = ? "
-                            "AND review_status = 'queued'", (chat_id, mid)).rowcount for mid in ids)
+def _requeue(conn, chat_id: int, ids: list, refund: bool = True) -> int:
+    """Vocali mandati ma senza risposta: tornano da rivedere. Con «refund» il tentativo non conta
+    (rete assente, credito finito, richiesta mai partita)."""
+    back = "MAX(COALESCE(review_attempts, 0) - 1, 0)" if refund else "review_attempts"
+    n = 0
+    for mid in ids:
+        n += conn.execute(f"UPDATE messages SET review_status = NULL, review_attempts = {back} "
+                          "WHERE chat_id = ? AND id = ? AND review_status = 'queued'", (chat_id, mid)).rowcount
+    if not refund:            # interrotti troppe volte di fila: basta, se no si ripagano a ogni giro
+        for mid in ids:
+            conn.execute("UPDATE messages SET review_status = 'failed', "
+                         "review_error = 'La revisione si è interrotta più volte' WHERE chat_id = ? AND id = ? "
+                         "AND review_status IS NULL AND review_attempts >= ?", (chat_id, mid, MAX_TRIES))
+    return n
 
 
 def _parse(message) -> dict | None:
@@ -717,7 +799,8 @@ def apply_results(conn, batch_id: str, results) -> dict:
                 inner = getattr(getattr(res.result, "error", None), "error", None)
                 if "invalid_request" in str(getattr(inner, "type", "") or ""):
                     why = "Richiesta rifiutata dall'API: " + str(getattr(inner, "message", "") or "")[:200]
-                    tot["failed"] += _set_failed(conn, chat_id, ids, why)
+                    for k, v in _retry_or_fail(conn, chat_id, ids, why).items():
+                        tot[k] += v
                 else:            # errore temporaneo del servizio: si riprova al prossimo invio
                     tot["retry"] += _requeue(conn, chat_id, ids)
             else:                # canceled, expired
@@ -725,7 +808,6 @@ def apply_results(conn, batch_id: str, results) -> dict:
         for cid, nmap in targets.items():
             if cid not in seen:
                 tot["retry"] += _requeue(conn, chat_id, list(nmap.values()))
-        tot["failed"] += tot["rejected"]        # testo troppo diverso dal vocale: anche questi non riusciti
         cost = cost_usd(row["model"], usage, batch=True)
         outcome = _outcome(tot)
         conn.execute("UPDATE review_batches SET ended_at = ?, input_tokens = ?, output_tokens = ?, cost_usd = ?, "
@@ -761,7 +843,8 @@ def apply_day(conn, chat_id: int, nmap: dict, data: dict, model: str, *,
     for d in data.get("dubbi") or []:
         doubts[str(d.get("n"))].append(d)
     st = {"done": 0, "changed": 0, "fixes": 0, "doubts": 0, "skipped": 0, "stale": 0, "redone": 0,
-          "rejected": 0, "omitted": 0}
+          "rejected": 0, "omitted": 0, "failed": 0, "retry": 0}
+    api = expect == "queued"                     # dall'API: quello che manca si rimanda da solo
     now = D.now_iso()
     for num, mid in nmap.items():
         r = conn.execute("SELECT transcript, review_status, review_model, review_mode FROM messages "
@@ -775,12 +858,19 @@ def apply_day(conn, chat_id: int, nmap: dict, data: dict, model: str, *,
             continue
         orig = r["transcript"] or ""
         if rewrite:
-            if num not in texts:
-                st["omitted"] += 1                   # Claude l'ha saltato: resta il testo di Whisper
-            e = apply_rewrite(orig, texts.get(num, orig), doubts.get(num, []))
+            if num not in texts:                     # Claude l'ha saltato: non è rivisto, resta da rivedere
+                st["omitted"] += 1
+                if api:
+                    for k, v in _retry_or_fail(conn, chat_id, [mid], SKIPPED).items():
+                        st[k] += v
+                continue
+            e = apply_rewrite(orig, texts[num], doubts.get(num, []))
             if e is None:                            # troppo diverso dal vocale: non ci si fida
                 st["rejected"] += 1
-                if not again:
+                if api:
+                    for k, v in _retry_or_fail(conn, chat_id, [mid], REJECTED).items():
+                        st[k] += v
+                elif not again:
                     conn.execute("UPDATE messages SET review_status = 'failed', review_error = ?, review_model = ?, "
                                  "reviewed_at = ? WHERE chat_id = ? AND id = ?",
                                  (REJECTED, model, now, chat_id, mid))

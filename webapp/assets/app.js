@@ -271,7 +271,10 @@
     const synced = meta.last_sync_at ? new Date(meta.last_sync_at) : null;
     const ok = synced && !Number.isNaN(synced.getTime());
     const stale = !ok || Date.now() - synced.getTime() > 36 * 3600 * 1000;
-    return { meta, synced: ok ? synced : null, level: meta.last_error ? 'err' : stale ? 'warn' : 'ok' };
+    // che cosa non va, dal più grave: Telegram, Mac fermo, Whisper fermo, chat muta da troppi giorni
+    const why = meta.last_error ? 'err' : stale ? 'stale' : meta.transcribe_error ? 'whisper'
+      : Number(meta.quiet_days) > 0 ? 'quiet' : 'ok';
+    return { meta, synced: ok ? synced : null, why, level: why === 'err' || why === 'ok' ? why : 'warn' };
   }
 
   function nextRun(meta, synced) {
@@ -303,7 +306,8 @@
     const txt = s.level === 'err' ? 'Ultimo aggiornamento non riuscito'
       : s.synced ? `Aggiornato ${relWhen(s.meta.last_sync_at)}` : 'Mai aggiornato';
     el.className = 'sync ' + s.level;
-    el.title = s.level === 'warn' ? 'Nessun aggiornamento da più di un giorno' : '';
+    el.title = { stale: 'Nessun aggiornamento da più di un giorno', whisper: 'I vocali nuovi non si trascrivono',
+      quiet: `Da ${fmtNum(s.meta.quiet_days)} giorni non arrivano messaggi` }[s.why] || '';
     el.innerHTML = `<span class="dot" aria-hidden="true"></span>${esc(txt)}`;
   }
 
@@ -311,13 +315,19 @@
     const s = syncInfo();
     if (!s) return '';
     const t = s.meta.totals || {};
-    const title = { ok: 'Archivio aggiornato', warn: 'Aggiornamento in ritardo', err: 'Ultimo aggiornamento non riuscito' }[s.level];
+    const title = { ok: 'Archivio aggiornato', stale: 'Aggiornamento in ritardo', whisper: 'Trascrizioni ferme',
+      quiet: 'Nessun messaggio nuovo', err: 'Ultimo aggiornamento non riuscito' }[s.why];
     let text = s.synced ? `Ultimo aggiornamento da Telegram ${relWhen(s.meta.last_sync_at)}.` : 'Nessun aggiornamento da Telegram finora.';
     let extra = '';
     if (s.level === 'err') {
       extra = `<p class="small">${esc(String(s.meta.last_error).slice(0, 200))}</p><p>Si riprova da solo al prossimo giro.</p>`;
-    } else if (s.level === 'warn') {
+    } else if (s.why === 'stale') {
       text += ' Il Mac che lo aggiorna forse è spento: si rimette in pari appena si riaccende.';
+    } else if (s.why === 'whisper') {
+      text += ' I vocali nuovi però non si trascrivono: restano in coda e si riprova a ogni giro.';
+      extra = `<p class="small">${esc(String(s.meta.transcribe_error).slice(0, 200))}</p>`;
+    } else if (s.why === 'quiet') {
+      text += ` Da ${fmtNum(s.meta.quiet_days)} giorni non arrivano messaggi. Se nel gruppo avete scritto, il Trascrittore non li sta ricevendo.`;
     } else {
       const n = nextRun(s.meta, s.synced);
       if (n) text += ' ' + n;
@@ -344,6 +354,9 @@
         + `${rv.queued ? ` (altri ${fmtNum(rv.queued)} in revisione)` : ''}.</p>`;
     } else if (rv && rv.queued) {
       review = `<p class="small">In revisione con l'AI: ${plural(rv.queued, 'vocale', 'vocali')}.</p>`;
+    }
+    if (rv && rv.failed) {
+      review += `<p class="small">${plural(rv.failed, 'vocale non rivisto: resta', 'vocali non rivisti: restano')} con il testo di Whisper.</p>`;
     }
     let backup = '';
     if (s.meta.backup_error) {
@@ -764,6 +777,7 @@
       ['Vocali rivisti', `${fmtNum(st.done)}${st.transcribed ? ` di ${fmtNum(st.transcribed)}` : ''}`],
       ['Correzioni', fmtNum(st.fixes)],
       ['Punti incerti', fmtNum(st.doubts)],
+      ...(st.failed ? [['Non riusciti (resta il testo di Whisper)', fmtNum(st.failed)]] : []),
       ['Spesa con l\'API finora', usd(st.cost_usd)],
     ];
     return `<section class="card set" aria-labelledby="set-stats"><h2 id="set-stats">Andamento</h2>

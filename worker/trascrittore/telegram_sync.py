@@ -16,7 +16,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from telethon import TelegramClient, utils
+from telethon import TelegramClient, functions, utils
 from telethon.tl import types
 
 from . import __version__
@@ -24,6 +24,14 @@ from . import config as C
 from . import db as D
 
 log = logging.getLogger("trascrittore.telegram")
+
+# Quando un gruppo diventa un supergruppo, per Telegram è un'altra chat e i suoi messaggi
+# ricominciano da 1. Nell'archivio resta una chat sola: quelli nuovi hanno il loro numero più questo
+# (gli id di Telegram stanno sotto i 2,2 miliardi, quindi non si accavallano mai).
+MIGRATED_OFFSET = 10_000_000_000
+
+DOWNLOAD_TRIES = 48        # giri (uno all'ora) prima di arrendersi con un vocale che non si scarica
+DOWNLOAD_DOWN = 3          # errori di fila dopo i quali si lascia stare fino al giro dopo
 
 
 class NotAuthorized(RuntimeError):
@@ -281,7 +289,16 @@ def media_extension(kind: str, msg) -> str:
     return ext if ext.startswith(".") else ".bin"
 
 
-def message_record(msg, chat_id: int, tz: ZoneInfo, kinds: set[str]) -> dict:
+def reply_id(msg, offset: int = 0) -> int | None:
+    """Il messaggio a cui risponde, con il numero che ha nell'archivio. Dopo il passaggio a
+    supergruppo si può ancora rispondere a un messaggio del vecchio gruppo, che tiene il suo."""
+    if not msg.reply_to_msg_id:
+        return msg.reply_to_msg_id
+    old = isinstance(getattr(msg.reply_to, "reply_to_peer_id", None), types.PeerChat)
+    return msg.reply_to_msg_id + (0 if old else offset)
+
+
+def message_record(msg, chat_id: int, tz: ZoneInfo, kinds: set[str], offset: int = 0) -> dict:
     kind = classify(msg)
     local = msg.date.astimezone(tz)
     if kind == "service":
@@ -294,7 +311,7 @@ def message_record(msg, chat_id: int, tz: ZoneInfo, kinds: set[str]) -> dict:
     wanted = kind in kinds
     return {
         "chat_id": chat_id,
-        "id": msg.id,
+        "id": msg.id + offset,
         "date_utc": msg.date.astimezone(timezone.utc).isoformat(timespec="seconds"),
         "ts": int(msg.date.timestamp()),
         "day": local.strftime("%Y-%m-%d"),
@@ -308,7 +325,7 @@ def message_record(msg, chat_id: int, tz: ZoneInfo, kinds: set[str]) -> dict:
         "media_mime": getattr(f, "mime_type", None) if f else None,
         "media_status": "pending" if wanted else None,
         "transcript_status": "pending" if wanted else None,
-        "reply_to": msg.reply_to_msg_id,
+        "reply_to": reply_id(msg, offset),
         "fwd_from": forward_name(msg),
         "edit_date_utc": msg.edit_date.astimezone(timezone.utc).isoformat(timespec="seconds")
         if msg.edit_date else None,
@@ -327,16 +344,22 @@ def start_datetime(cfg: dict) -> datetime:
 # ── Sincronizzazione ────────────────────────────────────────────────────────
 
 class Syncer:
-    def __init__(self, client: TelegramClient, conn, cfg: dict, chat_id: int):
+    """Legge una chat di Telegram. «chat_id» è quella dell'archivio e «offset» quanto si somma ai
+    numeri dei messaggi: 0, oppure MIGRATED_OFFSET per il supergruppo nato dal gruppo archiviato."""
+
+    def __init__(self, client: TelegramClient, conn, cfg: dict, chat_id: int, offset: int = 0,
+                 stats: SyncStats | None = None):
         self.client = client
         self.conn = conn
         self.cfg = cfg
         self.chat_id = chat_id
+        self.offset = offset
         self.tz = ZoneInfo(cfg["timezone"])
         self.kinds = set(cfg["transcription"].get("kinds") or [])
-        self.max_attempts = int(cfg["transcription"].get("max_attempts") or 3)
-        self.stats = SyncStats()
+        self.stats = stats or SyncStats()
         self._seen_senders: set[int] = set()
+        self._tried: set[int] = set()     # vocali già provati in questo giro: contano una volta sola
+        self._down = 0                    # download non riusciti di fila
 
     def _remember_sender(self, msg) -> None:
         sender = getattr(msg, "sender", None)
@@ -349,23 +372,27 @@ class Syncer:
     async def store(self, msg, *, rescan: bool = False) -> None:
         if isinstance(msg, types.MessageEmpty):
             return
-        rec = message_record(msg, self.chat_id, self.tz, self.kinds)
-        old = D.message_row(self.conn, self.chat_id, msg.id)
+        rec = message_record(msg, self.chat_id, self.tz, self.kinds, self.offset)
+        old = D.message_row(self.conn, self.chat_id, rec["id"])
         D.upsert_message(self.conn, rec)
         self._remember_sender(msg)
         if old is None:
             self.stats.new += 1
         elif rescan and (old["text"] or "") != (rec["text"] or ""):
             self.stats.updated += 1
-            log.info("Messaggio %s del %s modificato: testo aggiornato", msg.id, rec["day"])
-        row = D.message_row(self.conn, self.chat_id, msg.id)
-        if rec["kind"] in self.kinds and row["media_status"] == "pending":
+            log.info("Messaggio %s del %s modificato: testo aggiornato", rec["id"], rec["day"])
+        row = D.message_row(self.conn, self.chat_id, rec["id"])
+        if rec["kind"] in self.kinds and row["media_status"] == "pending" and rec["id"] not in self._tried:
             await self.download(msg, row)
 
     async def download(self, msg, row) -> None:
-        kind = row["kind"]
+        """Scarica un vocale. Se non riesce resta in attesa e si riprova alla fine del giro e poi a
+        ogni giro: un guasto di Telegram di qualche minuto, o di qualche ora, non fa perdere niente."""
+        if self._down >= DOWNLOAD_DOWN:
+            return
+        kind, mid = row["kind"], row["id"]
         local = msg.date.astimezone(self.tz)
-        rel = Path("media") / local.strftime("%Y") / local.strftime("%m") / f"{msg.id}{media_extension(kind, msg)}"
+        rel = Path("media") / local.strftime("%Y") / local.strftime("%m") / f"{mid}{media_extension(kind, msg)}"
         dest = C.DATA_DIR / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_name(dest.name + ".part")
@@ -376,26 +403,40 @@ class Syncer:
             os.replace(part, dest)
             self.conn.execute(
                 "UPDATE messages SET media_path = ?, media_status = 'downloaded', media_error = NULL "
-                "WHERE chat_id = ? AND id = ?", (str(rel), self.chat_id, msg.id))
+                "WHERE chat_id = ? AND id = ?", (str(rel), self.chat_id, mid))
             self.stats.downloaded += 1
+            if mid in self._tried:               # riuscito al secondo colpo, nello stesso giro
+                self.stats.download_failed -= 1
+            self._down = 0
         except Exception as exc:  # noqa: BLE001 — un vocale non deve fermare tutto
             part.unlink(missing_ok=True)
-            attempts = (row["media_attempts"] or 0) + 1
-            final = attempts >= self.max_attempts
+            first = mid not in self._tried            # più prove nello stesso giro valgono un tentativo
+            attempts = (row["media_attempts"] or 0) + (1 if first else 0)
+            final = attempts >= DOWNLOAD_TRIES
             self.conn.execute(
                 "UPDATE messages SET media_attempts = ?, media_error = ?, media_status = ?, "
                 "transcript_status = CASE WHEN ? THEN 'failed' ELSE transcript_status END, "
                 "transcript_error = CASE WHEN ? THEN 'vocale non scaricabile' ELSE transcript_error END "
                 "WHERE chat_id = ? AND id = ?",
                 (attempts, str(exc)[:500], "failed" if final else "pending", final, final,
-                 self.chat_id, msg.id))
-            self.stats.download_failed += 1
-            log.warning("Download del messaggio %s non riuscito (tentativo %d): %s", msg.id, attempts, exc)
+                 self.chat_id, mid))
+            self.stats.download_failed += 1 if first else 0
+            self._down += 1
+            log.warning("Download del messaggio %s non riuscito (giro %d di %d): %s", mid, attempts, DOWNLOAD_TRIES, exc)
+            if self._down == DOWNLOAD_DOWN:
+                log.warning("I file di Telegram non rispondono: riprovo al prossimo giro")
+        self._tried.add(mid)
         self.conn.commit()
+
+    @property
+    def _range(self) -> tuple[int, int, int]:
+        """Per le query: la chat e i numeri dei suoi messaggi nell'archivio."""
+        return self.chat_id, self.offset, self.offset + MIGRATED_OFFSET
 
     async def fetch_new(self, entity, *, since: datetime | None = None) -> None:
         last_id = self.conn.execute(
-            "SELECT MAX(id) FROM messages WHERE chat_id = ?", (self.chat_id,)).fetchone()[0]
+            "SELECT MAX(id) FROM messages WHERE chat_id = ? AND id >= ? AND id < ?", self._range).fetchone()[0]
+        last_id = last_id - self.offset if last_id else None
         if since is not None:
             it = self.client.iter_messages(entity, reverse=True, offset_date=since)
             log.info("Lettura dei messaggi dal %s", since.astimezone(self.tz).strftime("%d/%m/%Y"))
@@ -426,12 +467,12 @@ class Syncer:
 
     async def retry_downloads(self, entity) -> None:
         rows = self.conn.execute(
-            "SELECT id FROM messages WHERE chat_id = ? AND media_status = 'pending' ORDER BY id",
-            (self.chat_id,)).fetchall()
+            "SELECT id FROM messages WHERE chat_id = ? AND id >= ? AND id < ? AND media_status = 'pending' ORDER BY id",
+            self._range).fetchall()
         ids = [r["id"] for r in rows]
         for i in range(0, len(ids), 100):
             batch = ids[i:i + 100]
-            msgs = await self.client.get_messages(entity, ids=batch)
+            msgs = await self.client.get_messages(entity, ids=[mid - self.offset for mid in batch])
             for msg_id, msg in zip(batch, msgs):
                 row = D.message_row(self.conn, self.chat_id, msg_id)
                 if msg is None or isinstance(msg, types.MessageEmpty):
@@ -444,25 +485,63 @@ class Syncer:
                 await self.download(msg, row)
 
 
-async def sync(conn, cfg: dict, *, since: datetime | None = None) -> SyncStats:
+async def _sources(client: TelegramClient, conn, cfg: dict) -> tuple[int, str, list]:
+    """Da dove leggere: (chat dell'archivio, titolo, [(chat di Telegram, offset), …]).
+
+    Di solito è una sola. Se il gruppo è diventato un supergruppo sono due: il vecchio, per gli
+    ultimi messaggi, e il nuovo, che continua lo stesso archivio."""
+    entity, peer_id, title = await find_chat(client, cfg)
+    archived = D.meta_get(conn, "chat_id")
+    archived = int(archived) if archived else None
+    moved_to = getattr(entity, "migrated_to", None)
+    if moved_to is not None and not isinstance(moved_to, types.InputChannelEmpty):
+        new = await client.get_entity(moved_to)
+        if D.meta_get(conn, "chat_peer_id") is None:
+            log.info("Il gruppo «%s» è diventato un supergruppo: l'archivio continua da lì", title)
+        D.meta_set(conn, "chat_peer_id", str(utils.get_peer_id(new)))
+        return archived or peer_id, utils.get_display_name(new) or title, [(entity, 0), (new, MIGRATED_OFFSET)]
+    if isinstance(entity, (types.ChatForbidden, types.ChannelForbidden)) or getattr(entity, "left", False) \
+            or getattr(entity, "deactivated", False):
+        raise ChatNotFound(f"L'account non fa più parte di «{title}», o la chat è stata chiusa: "
+                           "non arrivano più messaggi nuovi.")
+    if archived is None or archived == peer_id:
+        return peer_id, title, [(entity, 0)]
+    # config.local.json indica un'altra chat: va bene solo se è il supergruppo di quella archiviata
+    if D.meta_get(conn, "chat_peer_id") != str(peer_id):
+        came_from = None
+        if isinstance(entity, types.Channel):
+            full = await client(functions.channels.GetFullChannelRequest(entity))
+            came_from = getattr(full.full_chat, "migrated_from_chat_id", None)
+        if came_from is None or utils.get_peer_id(types.PeerChat(came_from)) != archived:
+            raise ChatNotFound(f"L'archivio è di un'altra chat (id {archived}), mentre config.local.json indica "
+                               f"«{title}» (id {peer_id}). Scegli quella giusta con «./trascrittore login».")
+        D.meta_set(conn, "chat_peer_id", str(peer_id))
+    return archived, title, [(entity, MIGRATED_OFFSET)]
+
+
+async def sync(conn, cfg: dict, *, since: datetime | None = None, downloads_only: bool = False) -> SyncStats:
+    """Aggiorna l'archivio. Con «downloads_only» riprova soltanto i vocali non ancora scaricati."""
     client = make_client(cfg)
     await client.connect()
     try:
         if not await client.is_user_authorized():
             raise NotAuthorized("La sessione Telegram non è valida (scaduta o chiusa da un altro "
                                 "dispositivo): esegui di nuovo «./trascrittore login».")
-        entity, chat_id, title = await find_chat(client, cfg)
-        syncer = Syncer(client, conn, cfg, chat_id)
-        syncer.stats.chat_title = title
+        chat_id, title, sources = await _sources(client, conn, cfg)
+        stats = SyncStats(chat_title=title)
         D.meta_set(conn, "chat_id", str(chat_id))
         D.meta_set(conn, "chat_title", title)
         conn.commit()
-        await syncer.fetch_new(entity, since=since)
-        await syncer.rescan_recent(entity)
-        await syncer.retry_downloads(entity)
-        D.meta_set(conn, "last_sync_at", D.now_iso())
+        for entity, offset in sources:
+            syncer = Syncer(client, conn, cfg, chat_id, offset, stats)
+            if not downloads_only:
+                await syncer.fetch_new(entity, since=since)
+                await syncer.rescan_recent(entity)
+            await syncer.retry_downloads(entity)
+        if not downloads_only:
+            D.meta_set(conn, "last_sync_at", D.now_iso())
         conn.commit()
-        return syncer.stats
+        return stats
     finally:
         protect_session_file()
         await client.disconnect()

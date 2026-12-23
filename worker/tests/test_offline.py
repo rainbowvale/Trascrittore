@@ -402,7 +402,7 @@ def test_review_flow():
     ]
     res = R.collect(conn, cfg, client=fake)
     assert (res["done"], res["changed"], res["fixes"], res["doubts"], res["skipped"]) == (2, 1, 1, 1, 1)
-    assert (res["failed"], res["retry"]) == (1, 1)
+    assert (res["failed"], res["retry"]) == (0, 2)               # rifiutata e in errore: si rimandano
     assert abs(res["cost"] - 0.5 * (4000 * 4.0 + 1000 * 20.0) / 1e6) < 1e-12
     row = conn.execute("SELECT * FROM messages WHERE id = 32").fetchone()
     assert row["review_status"] == "done" and row["review_fixes"] == 1 and row["review_model"] == "claude-opus-5-5"
@@ -411,12 +411,14 @@ def test_review_flow():
     row = conn.execute("SELECT * FROM messages WHERE id = 33").fetchone()
     assert row["review_text"] is None and row["review_doubts"] == 1
     assert json.loads(row["review_marks"])[1] == {"t": "fragolino zaffo", "d": "non si capisce"}
-    status = dict(conn.execute("SELECT id, review_status FROM messages WHERE id IN (34, 35, 36)").fetchall())
-    assert status == {34: "failed", 35: None, 36: None}
+    status = [tuple(r) for r in conn.execute(
+        "SELECT id, review_status, review_attempts FROM messages WHERE id IN (34, 35, 36) ORDER BY id")]
+    assert status == [(34, None, 1), (35, None, 0), (36, None, None)]       # l'errore del servizio non conta
     assert R.in_flight(conn) is None and R.collect(conn, cfg, client=fake) is None
-    assert R.pending_days(conn, cfg) == ["2025-05-03"]
+    assert R.pending_days(conn, cfg) == ["2025-05-02", "2025-05-03"]
     c = R.counts(conn)
-    assert (c["done"], c["changed"], c["fixes"], c["doubts"], c["failed"], c["batches"]) == (2, 1, 1, 1, 1, 1)
+    assert (c["done"], c["changed"], c["fixes"], c["doubts"], c["failed"], c["batches"]) == (2, 1, 1, 1, 0, 1)
+    conn.execute("UPDATE messages SET review_status = 'failed' WHERE id = 34")      # fuori dal resto della prova
     assert R.estimate(conn, cfg, ["2025-05-03"])["measured"]
 
     out = Path(_tmp) / "pubblicato-revisione.sqlite"
@@ -444,12 +446,12 @@ def test_review_flow():
             {"n": 1, "testo": "Stasera pizza? Portate le bibite, il dolce e anche le carte da gioco."}], "dubbi": []})),
     ]
     res = R.collect(conn, cfg, client=fake)
-    assert (res["done"], res["changed"], res["rejected"], res["failed"]) == (1, 1, 1, 1)
+    assert (res["done"], res["changed"], res["rejected"], res["failed"], res["retry"]) == (1, 1, 1, 0, 1)
     row = conn.execute("SELECT * FROM messages WHERE id = 32").fetchone()
     assert (row["review_text"], row["review_mode"], json.loads(row["review_marks"])) == \
         ("Nuovo testo.", R.MODE, ["Nuovo testo."])
     row = conn.execute("SELECT * FROM messages WHERE id = 35").fetchone()
-    assert (row["review_status"], row["review_error"]) == ("failed", R.REJECTED)
+    assert (row["review_status"], row["review_error"]) == (None, R.REJECTED)       # troppo diverso: si ritenta
 
     # richieste dirette (da v0.6.1): ogni giornata parte subito e si applica appena torna
     conn.execute("UPDATE messages SET transcript = 'ok ci vediamo a Sisi', " + D.REVIEW_RESET + " WHERE id = 32")
@@ -586,6 +588,437 @@ def test_review_claude_code():
     assert (r["rejected"], r["redone"]) == (1, 0)
     assert conn.execute("SELECT review_text FROM messages WHERE id = 42").fetchone()[0] == \
         "Ci vediamo ad Assisi alle sette."                                       # resta quella di prima
+
+
+# ── Guasti: niente si ferma e niente si perde senza avvisare ─────────────────
+
+def _voice_db(name, notes, status="done"):
+    """Archivio inventato con dei vocali: [(id, giorno, trascrizione), …]."""
+    conn = D.connect(Path(_tmp) / f"{name}.sqlite")
+    D.meta_set(conn, "chat_id", str(CHAT))
+    D.meta_set(conn, "last_sync_at", D.now_iso())
+    for mid, day, text in notes:
+        when = datetime.fromisoformat(f"{day}T09:00:00+00:00").replace(minute=mid % 60)
+        rec = T.message_record(msg(mid, date=when, uid=222, media=doc("audio/ogg", [
+            types.DocumentAttributeAudio(duration=30, voice=True)])), CHAT, TZ, {"voice"})
+        rec["sender_name"] = "Bruno"
+        D.upsert_message(conn, rec)
+        conn.execute("UPDATE messages SET media_status = 'downloaded', media_path = ?, transcript_status = ?, "
+                     "transcript = ? WHERE id = ?", (f"media/{mid}.ogg", status, text if status == "done" else None, mid))
+    conn.commit()
+    return conn
+
+
+class _Claude:
+    """Client finto: «reply(numeri, testo)» torna (stop_reason, risposta) oppure solleva un errore."""
+
+    def __init__(self, reply):
+        from types import SimpleNamespace as NS
+
+        self.asked = []
+        outer = self
+
+        class Stream:
+            def __init__(self, **params):
+                self.prompt = params["messages"][0]["content"]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def get_final_message(self):
+                import re
+                nums = [int(n) for n in re.findall(r"^\[(\d+)\].*DA RIVEDERE:$", self.prompt, re.M)]
+                outer.asked.append(nums)
+                stop, data = reply(nums, self.prompt)
+                return NS(stop_reason=stop, content=[NS(type="text", text=json.dumps(data))],
+                          usage=NS(input_tokens=1000, output_tokens=100))
+        self.messages = NS(stream=lambda **p: Stream(**p))
+
+
+def _echo(nums, prompt):
+    return "end_turn", {"vocali": [{"n": n, "testo": "Ciao Anna, ci vediamo domani."} for n in nums], "dubbi": []}
+
+
+def _main(conn, claude=None):
+    """Il modulo del giro, con le notifiche raccolte in una lista e il client di Claude finto."""
+    from trascrittore import __main__ as M
+    from trascrittore import review as R
+
+    sent = []
+    M.notify = lambda cfg, message: sent.append(message)
+    if claude is not None:
+        R.make_client = lambda cfg: claude
+    cfg = C.load()
+    cfg["review"].update(enabled=True, api_key="x", since="2025-01-01")
+    return M, R, cfg, sent
+
+
+def test_review_interrupted():
+    """Il Mac si spegne a metà di una revisione: al giro dopo riparte da sola (prima restava bloccata)."""
+    import subprocess
+
+    conn = _voice_db("interrotta", [(1, "2025-05-01", "ciao Anna ci vediamo domani")])
+    M, R, cfg, sent = _main(conn, _Claude(_echo))
+    kill = ("import os, sys; sys.path.insert(0, sys.argv[2])\n"
+            "from types import SimpleNamespace as NS\n"
+            "from pathlib import Path\n"
+            "from trascrittore import config as C, db as D, review as R\n"
+            "conn = D.connect(Path(sys.argv[1]))\n"
+            "R.review_now(conn, C.load(), ['2025-05-01'], client=NS(messages=NS(stream=lambda **p: os._exit(9))))\n")
+    path, code = str(Path(_tmp) / "interrotta.sqlite"), str(Path(__file__).resolve().parents[1])
+    assert subprocess.run([sys.executable, "-c", kill, path, code], capture_output=True).returncode == 9
+    assert conn.execute("SELECT review_status FROM messages").fetchone()[0] == "queued"      # rimasta a metà
+    assert R.direct_open(conn) is not None and R.in_flight(conn) is None
+    assert M.do_review(conn, cfg) is True
+    assert conn.execute("SELECT review_status, review_text FROM messages").fetchone()[:] == \
+        ("done", "Ciao Anna, ci vediamo domani.")
+    assert R.direct_open(conn) is None and D.meta_get(conn, "review_error") is None and sent == []
+    assert "interrotta" in conn.execute("SELECT outcome FROM review_batches ORDER BY created_at").fetchone()[0]
+
+    conn.execute("UPDATE messages SET " + D.REVIEW_RESET)          # interrotta sempre: non riparte all'infinito
+    conn.commit()
+    for n in range(R.MAX_TRIES):
+        subprocess.run([sys.executable, "-c", kill, path, code], capture_output=True)
+        if n < R.MAX_TRIES - 1:
+            R.recover_interrupted(conn)
+    assert M.do_review(conn, cfg) is True and R.pending_days(conn, cfg) == []
+    assert conn.execute("SELECT review_status FROM messages").fetchone()[0] == "failed"
+    assert sent == ["1 vocale non rivisto da Claude dopo 3 tentativi: resta il testo di Whisper."]
+
+    # anche con la revisione automatica spenta i vocali rimasti a metà si liberano
+    conn.execute("UPDATE messages SET " + D.REVIEW_RESET)
+    conn.commit()
+    subprocess.run([sys.executable, "-c", kill, path, code], capture_output=True)
+    cfg["review"]["enabled"] = False
+    assert M.do_review(conn, cfg) is True
+    assert conn.execute("SELECT review_status FROM messages").fetchone()[0] is None
+
+
+def test_review_retries():
+    """Giornata rifiutata, troncata o fuori formato e vocali saltati: si ritenta, poi si avvisa."""
+    notes = [(n, "2025-05-01", "ciao Anna ci vediamo domani") for n in range(1, 5)]
+    for stop in ("refusal", "max_tokens", "schema_enforcement_failed"):
+        conn = _voice_db("ritenta-" + stop, notes)
+        claude = _Claude(lambda nums, prompt, stop=stop: (stop, {}))
+        M, R, cfg, sent = _main(conn, claude)
+        for expected in ([[1, 2, 3, 4]], [[1, 2], [3, 4]], [[1], [2], [3], [4]]):    # sempre meno vocali insieme
+            claude.asked.clear()
+            assert M.do_review(conn, cfg) is True and sorted(claude.asked) == expected
+        assert {r[0] for r in conn.execute("SELECT review_status FROM messages")} == {"failed"}
+        assert sent == ["4 vocali non rivisti da Claude dopo 3 tentativi: resta il testo di Whisper."]
+        claude.asked.clear()
+        assert M.do_review(conn, cfg) is True and claude.asked == []                 # e non si paga più
+        out = Path(_tmp) / f"pubblicato-{stop}.sqlite"
+        P.build(conn, cfg, out)
+        meta = dict(sqlite3.connect(out).execute("SELECT k, v FROM meta"))
+        assert json.loads(meta["review"])["failed"] == 4                             # lo mostra la web-app
+
+    # Claude salta un vocale: non risulta rivisto e si rimanda solo quello
+    conn = _voice_db("saltato", notes[:2])
+    claude = _Claude(lambda nums, prompt: _echo([n for n in nums if n != 2 or len(nums) == 1], prompt))
+    M, R, cfg, sent = _main(conn, claude)
+    M.do_review(conn, cfg)
+    rows = [tuple(r) for r in conn.execute("SELECT id, review_status, review_error FROM messages ORDER BY id")]
+    assert rows == [(1, "done", None), (2, None, R.SKIPPED)]
+    M.do_review(conn, cfg)
+    assert claude.asked == [[1, 2], [2]] and R.counts(conn)["done"] == 2 and sent == []
+
+    # una risposta che fa inciampare il programma non ferma le altre giornate
+    conn = _voice_db("strana", [(1, "2025-05-01", "ciao Anna ci vediamo domani"),
+                                (2, "2025-05-02", "ciao Anna ci vediamo domani")])
+    M, R, cfg, sent = _main(conn, _Claude(_echo))
+    real, day_one = R.apply_rewrite, [True]
+
+    def stumble(*a):
+        if day_one.pop() if day_one else False:
+            raise RuntimeError("imprevisto")
+        return real(*a)
+    R.apply_rewrite = stumble
+    try:
+        assert M.do_review(conn, cfg) is True
+    finally:
+        R.apply_rewrite = real
+    assert R.counts(conn)["done"] == 1 and len(R.pending_days(conn, cfg)) == 1
+    assert M.do_review(conn, cfg) is True and R.counts(conn)["done"] == 2
+
+    # errore mai visto in una richiesta: al massimo tre tentativi, poi basta (se no si paga a ogni giro)
+    conn = _voice_db("mai-visto", notes[:1])
+
+    def odd(nums, prompt):
+        raise RuntimeError("errore mai visto")
+    M, R, cfg, sent = _main(conn, _Claude(odd))
+    for _ in range(4):
+        assert M.do_review(conn, cfg) is True
+    assert R.counts(conn)["failed"] == 1 and len(sent) == 1
+
+    # accesso scaduto: si avvisa subito e nessun vocale consuma tentativi
+    conn = _voice_db("accesso-scaduto", notes[:2])
+
+    def expired(nums, prompt):
+        raise R._sdk().CredentialsError("accesso scaduto")
+    M, R, cfg, sent = _main(conn, _Claude(expired))
+    for _ in range(4):
+        assert M.do_review(conn, cfg) is False
+    assert len(sent) == 1 and "ant auth login" in sent[0] and "ant auth login" in D.meta_get(conn, "review_error")
+    assert {tuple(r) for r in conn.execute("SELECT review_status, review_attempts FROM messages")} == {(None, 0)}
+
+    # rete assente: non conta come tentativo; se dura più di un giorno si avvisa
+    conn = _voice_db("senza-rete", notes[:1])
+
+    def offline(nums, prompt):
+        raise R._sdk().APIConnectionError(request=None)
+    M, R, cfg, sent = _main(conn, _Claude(offline))
+    for _ in range(5):
+        assert M.do_review(conn, cfg) is True
+    assert tuple(conn.execute("SELECT review_status, review_attempts FROM messages").fetchone()) == (None, 0) and sent == []
+    D.meta_set(conn, "review_waiting_since", "2025-05-01T00:00:00+00:00")
+    assert M.do_review(conn, cfg) is False and "Da più di un giorno" in sent[0]
+    M, R, cfg, sent = _main(conn, _Claude(_echo))
+    assert M.do_review(conn, cfg) is True and D.meta_get(conn, "review_waiting_since") is None
+
+
+class _Telegram:
+    """Client di Telegram finto: chat inventate, messaggi per id e file che si possono guastare."""
+
+    def __init__(self, chats, current):
+        self.chats, self.current, self.broken, self.downloads = chats, current, set(), []
+
+    async def connect(self): pass
+    async def disconnect(self): pass
+    async def is_user_authorized(self): return True
+
+    async def __call__(self, request):                     # GetFullChannelRequest
+        from types import SimpleNamespace as NS
+        return NS(full_chat=NS(migrated_from_chat_id=getattr(self, "came_from", None)))
+
+    async def get_entity(self, what):
+        return next(e for e in self.chats if e.id == getattr(what, "channel_id", None)) \
+            if isinstance(what, types.InputChannel) else self.current
+
+    def iter_messages(self, entity, reverse, min_id=0, offset_date=None):
+        async def g():
+            for m in sorted(self.chats[entity], key=lambda m: m.id):
+                if m.id > min_id and (offset_date is None or m.date >= offset_date):
+                    yield m
+        return g()
+
+    async def get_messages(self, entity, ids):
+        by_id = {m.id: m for m in self.chats[entity]}
+        return [by_id.get(i) for i in ids]
+
+    async def download_media(self, m, file):
+        self.downloads.append(m.id)
+        if "tutti" in self.broken or m.id in self.broken:
+            raise TimeoutError("i file di Telegram non rispondono")
+        Path(file).write_bytes(b"audio")
+        return file
+
+
+class _Chat(types.Chat):
+    __hash__ = object.__hash__
+
+
+class _Channel(types.Channel):
+    __hash__ = object.__hash__
+
+
+def _group(**kw):
+    return _Chat(id=5, title="Prova", photo=types.ChatPhotoEmpty(), participants_count=3,
+                 date=datetime(2025, 4, 1, tzinfo=timezone.utc), version=1, **kw)
+
+
+def _note(mid, when, peer, **kw):
+    return types.Message(id=mid, peer_id=peer, date=when, from_id=types.PeerUser(222), message="",
+                         media=doc("audio/ogg", [types.DocumentAttributeAudio(duration=9, voice=True)]), **kw)
+
+
+def _text(mid, when, peer, text, **kw):
+    return types.Message(id=mid, peer_id=peer, date=when, from_id=types.PeerUser(111), message=text, **kw)
+
+
+def _sync(conn, client, **kw):
+    import asyncio
+
+    cfg = C.load()
+    cfg["telegram"].update(chat_id=-5, chat_title="Prova")
+    T.make_client = lambda _: client
+    return asyncio.run(T.sync(conn, cfg, **kw))
+
+
+def test_downloads_survive_outages():
+    """I file di Telegram non rispondono per un po': i vocali restano in attesa e si riprovano."""
+    from datetime import timedelta
+
+    now, peer, group = datetime.now(timezone.utc) - timedelta(hours=3), types.PeerChat(5), _group()
+    tg = _Telegram({group: [_note(n, now + timedelta(minutes=n), peer) for n in range(1, 6)]}, group)
+    conn = D.connect(Path(_tmp) / "scaricamenti.sqlite")
+    q = lambda s: [tuple(r) for r in conn.execute(s)]  # noqa: E731
+
+    tg.broken = {"tutti"}
+    st = _sync(conn, tg)
+    assert tg.downloads == [1, 2, 3] and st.download_failed == 3              # dopo tre errori di fila smette
+    assert {r[0] for r in q("SELECT media_status FROM messages")} == {"pending"}
+    assert max(r[0] for r in q("SELECT media_attempts FROM messages")) == 1   # un giro, un tentativo solo
+    M, R, cfg, sent = _main(conn)
+    assert M.missing_downloads(conn) == 5 and not M.sync_due(conn, cfg)
+    before = D.meta_get(conn, "last_sync_at")
+    tg.broken = {2}
+    st = _sync(conn, tg, downloads_only=True)                                 # il giro dopo, un'ora più tardi
+    assert st.downloaded == 4 and D.meta_get(conn, "last_sync_at") == before
+    tg.downloads.clear()
+    tg.broken = {2}
+    _sync(conn, tg)
+    assert tg.downloads == [2, 2] and q("SELECT media_attempts FROM messages WHERE id = 2") == [(3,)]
+    conn.execute("UPDATE messages SET media_attempts = ? WHERE id = 2", (T.DOWNLOAD_TRIES - 1,))
+    _sync(conn, tg, downloads_only=True)                                      # dopo giorni ci si arrende
+    assert q("SELECT media_status, transcript_status FROM messages WHERE id = 2") == [("failed", "failed")]
+
+
+def test_group_becomes_supergroup():
+    """Il gruppo diventa un supergruppo: stesso archivio, nessun messaggio perso o sovrapposto."""
+    from datetime import timedelta
+
+    now, old, new = datetime.now(timezone.utc) - timedelta(days=1), types.PeerChat(5), types.PeerChannel(99)
+    at = lambda m: now + timedelta(minutes=m)  # noqa: E731
+    group = _group()
+    tg = _Telegram({group: [_text(101, at(0), old, "Ciao a tutti"), _note(102, at(1), old)]}, group)
+    conn = D.connect(Path(_tmp) / "supergruppo.sqlite")
+    _sync(conn, tg)
+
+    moved = _group(deactivated=True, migrated_to=types.InputChannel(channel_id=99, access_hash=1))
+    channel = _Channel(id=99, title="Prova", photo=types.ChatPhotoEmpty(), date=at(3), access_hash=1, megagroup=True)
+    tg = _Telegram({moved: [*tg.chats[group], types.MessageService(
+        id=103, peer_id=old, date=at(3), from_id=types.PeerUser(111), action=types.MessageActionChatMigrateTo(99))],
+        channel: [types.MessageService(id=1, peer_id=new, date=at(3), from_id=types.PeerUser(111),
+                                       action=types.MessageActionChannelMigrateFrom(title="Prova", chat_id=5)),
+                  _text(2, at(4), new, "Eccoci nel supergruppo"), _note(102, at(5), new),
+                  _text(104, at(6), new, "Rispondo al nuovo", reply_to=types.MessageReplyHeader(reply_to_msg_id=2)),
+                  _text(105, at(7), new, "Rispondo al vecchio", reply_to=types.MessageReplyHeader(
+                      reply_to_msg_id=101, reply_to_peer_id=old))]}, moved)
+    big = T.MIGRATED_OFFSET
+    for _ in range(2):                                                        # la seconda volta non aggiunge niente
+        _sync(conn, tg)
+        rows = {r["id"]: r for r in conn.execute("SELECT * FROM messages ORDER BY id")}
+        assert list(rows) == [101, 102, 103, big + 1, big + 2, big + 102, big + 104, big + 105]
+    assert {r["chat_id"] for r in rows.values()} == {-5} and D.meta_get(conn, "chat_id") == "-5"
+    assert (rows[big + 104]["reply_to"], rows[big + 105]["reply_to"]) == (big + 2, 101)
+    assert rows[102]["media_path"] != rows[big + 102]["media_path"]
+    assert {rows[i]["media_status"] for i in (102, big + 102)} == {"downloaded"}
+    cfg = C.load()
+    out = Path(_tmp) / "pubblicato-supergruppo.sqlite"
+    assert P.build(conn, cfg, out)["n"] == 8                                  # nella web-app è una chat sola
+
+    tg.current = channel                                                      # «login» rifatto sul supergruppo
+    tg.chats[channel].append(_text(106, at(9), new, "Ancora qui"))
+    _sync(conn, tg)
+    assert conn.execute("SELECT MAX(id) FROM messages").fetchone()[0] == big + 106
+    D.meta_set(conn, "chat_peer_id", None)                                    # archivio ripristinato da un backup vecchio
+    tg.came_from = 5
+    _sync(conn, tg)
+    assert D.meta_get(conn, "chat_peer_id") == "-1000000000099"
+    D.meta_set(conn, "chat_peer_id", None)
+    for wrong, came_from in ((channel, 7), (_group(left=True), None)):        # altra chat, oppure account uscito
+        tg.current, tg.came_from = wrong, came_from
+        tg.chats.setdefault(wrong, [])
+        try:
+            _sync(conn, tg)
+        except T.ChatNotFound:
+            pass
+        else:
+            raise AssertionError("chat sbagliata accettata")
+
+
+def test_quiet_chat():
+    import time as _time
+
+    conn = _voice_db("silenzio", [(1, "2025-05-01", "ciao")])
+    M, R, cfg, sent = _main(conn)
+    conn.execute("UPDATE messages SET ts = ?", (int(_time.time()) - 5 * 86400,))
+    M.check_quiet(conn, cfg)
+    M.check_quiet(conn, cfg)
+    assert D.meta_get(conn, "quiet_days") == "5" and len(sent) == 1 and "Da 5 giorni" in sent[0]
+    conn.execute("UPDATE messages SET ts = ?", (int(_time.time()) - 2 * 86400,))
+    M.check_quiet(conn, cfg)
+    assert D.meta_get(conn, "quiet_days") is None
+
+
+def test_whisper_outage():
+    """ffmpeg o il modello non vanno: la coda resta intera. Un file rotto invece si scarta da solo."""
+    from trascrittore import transcribe as W
+
+    conn = _voice_db("whisper", [(n, "2025-05-01", None) for n in (1, 2, 3)], status="pending")
+    (C.DATA_DIR / "media").mkdir(exist_ok=True)
+    for n in (1, 2, 3):
+        (C.DATA_DIR / "media" / f"{n}.ogg").write_bytes(b"x")
+    M, R, cfg, sent = _main(conn)
+    state = {"broken": True, "bad": set()}
+
+    class Fake(W.Transcriber):
+        def transcribe(self, path):
+            if state["broken"] or path.stem in state["bad"]:
+                raise RuntimeError("ffmpeg non trovato" if state["broken"] else "file illeggibile")
+            return {"text": "ciao Anna", "language": "it", "segments": []}
+    real, W.Transcriber = W.Transcriber, Fake
+    try:
+        for _ in range(5):                                       # cinque ore con Whisper fermo
+            assert M.do_transcribe(conn, cfg, False) is False
+        assert W.pending_count(conn) == 3 and "ffmpeg" in D.meta_get(conn, "transcribe_error")
+        assert conn.execute("SELECT MAX(transcript_attempts) FROM messages").fetchone()[0] == 0
+        assert len(sent) == 1 and sent[0].startswith("I vocali nuovi non si trascrivono")
+        state.update(broken=False, bad={"2"})
+        for _ in range(3):
+            assert M.do_transcribe(conn, cfg, False) is True
+        assert dict(conn.execute("SELECT id, transcript_status FROM messages").fetchall()) == \
+            {1: "done", 2: "failed", 3: "done"}
+        assert sent[1:] == ["1 vocale non si riesce a trascrivere: nella web-app risulta non riuscito."]
+        # il programma muore tre volte sullo stesso file: al quarto giro lo si salta
+        conn.execute("UPDATE messages SET transcript_status = 'pending', transcript_attempts = 3 WHERE id = 1")
+        conn.commit()
+        assert W.run_pending(conn, cfg).failed == 1 and W.pending_count(conn) == 0
+    finally:
+        W.Transcriber = real
+
+
+def test_round_goes_on():
+    """Un errore in una parte del giro non ferma le altre, e ogni problema ha il suo avviso."""
+    from argparse import Namespace
+
+    from trascrittore import backup as B
+    from trascrittore import web_settings as W
+
+    conn = _voice_db("giro", [(1, "2025-05-01", "ciao Anna ci vediamo domani")])
+
+    M, R, cfg, sent = _main(conn)
+
+    def odd(cfg):
+        raise RuntimeError("errore mai visto")
+    R.make_client = odd
+    cfg["publish"].update(ssh_host="server", ssh_user="utente")
+    saved = (C.DB_PATH, W.fetch, B.run, P.publish)
+    C.DB_PATH = Path(_tmp) / "giro.sqlite"
+    W.fetch = lambda cfg: None
+
+    def no_backup(*a):
+        raise B.BackupError("Backup sul server non riuscito: prova")
+
+    def no_publish(*a):
+        raise P.PublishError("Caricamento sul server non riuscito: prova")
+    B.run, P.publish = no_backup, no_publish
+    try:
+        for _ in range(3):                                       # tre giri: un avviso per problema, non uno in tutto
+            assert M._run(Namespace(if_due=True, publish=False), cfg) == 1
+        assert len(sent) == 3 and [w in m for w, m in zip(("errore mai visto", "Backup", "Caricamento"), sent)] == [True] * 3
+        done = []
+        B.run, P.publish = (lambda *a: done.append("backup")), (lambda *a: done.append("pubblicazione"))
+        R.make_client = lambda cfg: _Claude(_echo)
+        assert M._run(Namespace(if_due=True, publish=False), cfg) == 0
+        assert done == ["backup", "pubblicazione"] and R.counts(conn)["done"] == 1
+        assert not any(D.meta_get(conn, "notice:" + k) for k in M.ERRORS)       # se torna, si avvisa subito
+    finally:
+        C.DB_PATH, W.fetch, B.run, P.publish = saved
 
 
 def test_review_models():

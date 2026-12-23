@@ -38,7 +38,9 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
 1. **Aggiornamento da Telegram.** Una volta al giorno, dopo le 06:00, scarica i messaggi
    nuovi e rilegge gli ultimi 3 giorni per prendere le modifiche. La prima volta scarica
    tutto dal 1° aprile 2025. Si usa l'account Telegram dell'utente, non un bot: un bot non
-   vede i messaggi arrivati prima che entrasse nel gruppo.
+   vede i messaggi arrivati prima che entrasse nel gruppo. Un vocale che non si scarica resta
+   in attesa e si riprova a ogni giro. Se il gruppo diventa un supergruppo, l'archivio
+   continua da lì senza interruzioni.
 2. **Trascrizione.** I vocali e i videomessaggi sono trascritti sul Mac, con il modello
    `mlx-community/whisper-large-v3-turbo` sulla GPU Apple Silicon (circa 50 volte più veloce
    del tempo reale). Niente servizi cloud, niente costi, l'audio non esce dal Mac.
@@ -54,9 +56,18 @@ tutto in una web-app privata di `cittadinodelmondo.com`. Si entra dalla card
    giorno), una copia compressa e verificata va sul server, fuori dal sito.
 
 Il job di launchd parte ogni ora e al login. Se il Mac dormiva o era spento, recupera al
-risveglio o all'accensione. Mentre lavora tiene il Mac sveglio (`caffeinate`). Se qualcosa
-non va arriva una notifica di macOS e la web-app lo segnala in alto e nel riquadro sullo stato
-dell'archivio.
+risveglio o all'accensione. Mentre lavora tiene il Mac sveglio (`caffeinate`).
+
+**Se qualcosa non va.** Ogni parte del giro è indipendente: se la revisione o Whisper si
+fermano, backup e pubblicazione si fanno lo stesso. Arriva una notifica di macOS per ogni tipo
+di problema (al massimo una ogni 12 ore per tipo) e la web-app lo segnala in alto e nel
+riquadro sullo stato dell'archivio; un errore di pubblicazione lì non può arrivare, quindi si
+vede solo nella notifica e in `./trascrittore status`. In particolare:
+
+- se Whisper non funziona per nessun file (per esempio manca `ffmpeg`) i vocali restano in
+  coda; se il problema è un singolo file, dopo tre tentativi risulta non riuscito;
+- se per 4 giorni non arriva nessun messaggio arriva un avviso: può essere un silenzio vero,
+  oppure la chat non si legge più.
 
 ## Installazione (una volta sola)
 
@@ -131,6 +142,7 @@ Log: `data/logs/trascrittore.log` (worker) e `data/logs/launchd.log` (avvii auto
 
 - `start_date`: primo giorno archiviato (predefinito `2025-04-01`).
 - `daily_time`: ora dopo la quale parte l'aggiornamento del giorno (predefinito `06:00`).
+- `quiet_days`: dopo quanti giorni senza messaggi avvisare (predefinito 4, `0` = mai).
 - `transcription.initial_prompt`: frase con i nomi propri ricorrenti, per farli scrivere
   bene a Whisper.
 - `transcription.kinds`: cosa trascrivere (predefinito `voice` e `video_note`: vocali e
@@ -159,8 +171,11 @@ parole di chi parla. I pezzi che non si capiscono restano com'erano e sono segna
 
 - La trascrizione di Whisper resta nell'archivio: il testo rivisto è un livello in più. Il Mac
   lo confronta parola per parola con quello di Whisper e scarta le risposte troppo diverse dal
-  vocale (riscritto, riassunto o allungato): quei vocali restano con il testo di Whisper e
-  risultano «non riusciti».
+  vocale (riscritto, riassunto o allungato).
+- Quello che non torna bene (testo scartato, vocale saltato, giornata rifiutata o troncata) si
+  rimanda al giro dopo, con meno vocali per volta. Dopo tre tentativi quei vocali restano con il
+  testo di Whisper e risultano «non riusciti»: lo dicono una notifica e la web-app. Se il Mac si
+  spegne a metà, la revisione riparte da sola al giro successivo.
 - Nella web-app i vocali riletti da Claude hanno l'etichetta «Rivisto dall'AI». Le parole
   cambiate sono evidenziate in verde: toccandole si vede che cosa aveva scritto Whisper.
   Punteggiatura e maiuscole non si evidenziano. I punti incerti sono sottolineati a puntini.
@@ -245,7 +260,7 @@ Poi `./trascrittore review --check` verifica l'accesso senza spendere niente.
 | `./trascrittore review --all` | manda tutti i giorni ancora da rivedere |
 | `./trascrittore review --estimate --all` | solo la stima, senza mandare niente (va con ogni scelta dei giorni) |
 | `./trascrittore review --model claude-sonnet-5-5 --month …` | usa un altro modello per questo invio |
-| `./trascrittore review --cancel` | ferma la revisione in corso |
+| `./trascrittore review --cancel` | ferma un lotto in blocco rimasto in corso (fino alla v0.6) |
 | `./trascrittore review --export --all` | scrive i giorni da rivedere in file per Claude Code (vedi sotto) |
 | `./trascrittore review --export --redo --all` | come sopra, più i vocali rivisti con le regole di prima (fino alla v0.5), da rifare |
 | `./trascrittore review --import` | applica le risposte scritte da Claude Code e aggiorna la web-app |

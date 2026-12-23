@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import tempfile
 import time
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +30,11 @@ _HALLUCINATION = re.compile(
     r")[\s.!]*$",
     re.IGNORECASE,
 )
+
+
+class WhisperBroken(RuntimeError):
+    """Whisper non funziona per nessun file (ffmpeg o modello mancante, GPU): non è colpa dei vocali,
+    che restano in coda senza consumare tentativi."""
 
 
 def clean_segments(segments: list[dict]) -> list[dict]:
@@ -80,6 +87,22 @@ class Transcriber:
         text = " ".join(s["text"] for s in segments).strip()
         return {"text": text, "language": result.get("language"), "segments": segments}
 
+    def self_test(self) -> str | None:
+        """Prova Whisper su un secondo di silenzio creato qui: None se funziona, se no il motivo.
+        Serve a distinguere un vocale difettoso da un guasto che li fermerebbe tutti."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "prova.wav"
+            with wave.open(str(sample), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(16000)
+                w.writeframes(b"\0\0" * 16000)
+            try:
+                self.transcribe(sample)
+            except Exception as exc:  # noqa: BLE001 — qualunque errore qui vuol dire che Whisper non va
+                return str(exc) or type(exc).__name__
+        return None
+
 
 @dataclass
 class TranscribeStats:
@@ -112,6 +135,13 @@ def run_pending(conn, cfg: dict, *, budget_secs: float | None = None, limit: int
     max_attempts = int(tcfg.get("max_attempts") or 3)
     tr = transcriber or Transcriber(tcfg)
     stats = TranscribeStats()
+    # tentativi finiti senza un esito: il programma si è chiuso più volte sullo stesso file
+    stats.failed += conn.execute(
+        "UPDATE messages SET transcript_status = 'failed', "
+        "transcript_error = 'il programma si è chiuso più volte durante la trascrizione' "
+        "WHERE transcript_status = 'pending' AND media_status = 'downloaded' AND transcript_attempts >= ?",
+        (max_attempts,)).rowcount
+    conn.commit()
     rows = conn.execute(
         "SELECT chat_id, id, day, time, kind, media_path, media_duration, transcript_attempts "
         "FROM messages WHERE transcript_status = 'pending' AND media_status = 'downloaded' "
@@ -133,6 +163,10 @@ def run_pending(conn, cfg: dict, *, budget_secs: float | None = None, limit: int
             conn.commit()
             continue
         t0 = time.monotonic()
+        # il tentativo si conta prima: se il programma muore su questo file, non ci riprova per sempre
+        attempts = (r["transcript_attempts"] or 0) + 1
+        conn.execute("UPDATE messages SET transcript_attempts = ? WHERE chat_id = ? AND id = ?", (attempts, *key))
+        conn.commit()
         try:
             res = tr.transcribe(path)
             elapsed = time.monotonic() - t0
@@ -140,7 +174,7 @@ def run_pending(conn, cfg: dict, *, budget_secs: float | None = None, limit: int
             conn.execute(
                 "UPDATE messages SET transcript = ?, transcript_status = ?, transcript_model = ?, "
                 "transcript_lang = ?, transcript_segments = ?, transcript_error = NULL, "
-                "transcript_attempts = transcript_attempts + 1, transcribed_at = ?, " + D.REVIEW_RESET + " "
+                "transcribed_at = ?, " + D.REVIEW_RESET + " "
                 "WHERE chat_id = ? AND id = ?",
                 (res["text"], status, tr.model_ref, res["language"],
                  json.dumps(res["segments"], ensure_ascii=False), D.now_iso(), *key))
@@ -156,7 +190,12 @@ def run_pending(conn, cfg: dict, *, budget_secs: float | None = None, limit: int
                 log.info("[%d/%d] %s %s — %ds di audio in %.1fs", i, len(rows), r["day"], r["time"][:5],
                          dur, elapsed)
         except Exception as exc:  # noqa: BLE001 — un file difettoso non ferma gli altri
-            attempts = (r["transcript_attempts"] or 0) + 1
+            problem = tr.self_test()
+            if problem is not None:            # non va con nessun file: ci si ferma, senza contare il tentativo
+                conn.execute("UPDATE messages SET transcript_attempts = ?, transcript_error = ? "
+                             "WHERE chat_id = ? AND id = ?", (attempts - 1, str(exc)[:500], *key))
+                conn.commit()
+                raise WhisperBroken(f"Whisper non funziona: {problem[:300]}") from exc
             final = attempts >= max_attempts
             conn.execute(
                 "UPDATE messages SET transcript_attempts = ?, transcript_error = ?, transcript_status = ? "

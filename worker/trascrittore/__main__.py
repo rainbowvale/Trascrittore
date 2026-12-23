@@ -92,28 +92,39 @@ def notify(cfg: dict, message: str) -> None:
         pass
 
 
-def _notify_throttled(conn, cfg: dict, message: str) -> None:
-    """Notifica macOS, al massimo una ogni 12 ore."""
-    last_notice = D.meta_get(conn, "last_notice_at")
-    if last_notice and datetime.fromisoformat(last_notice) > datetime.now(timezone.utc) - timedelta(hours=12):
+def _notify_throttled(conn, cfg: dict, kind: str, message: str) -> None:
+    """Notifica macOS, al massimo una ogni 12 ore per ogni tipo di problema: un errore che dura (per
+    esempio il credito finito) non deve nascondere un backup che non riesce."""
+    key = "notice:" + kind
+    last = D.meta_get(conn, key)
+    if last and datetime.fromisoformat(last) > datetime.now(timezone.utc) - timedelta(hours=12):
         return
-    D.meta_set(conn, "last_notice_at", D.now_iso())
+    D.meta_set(conn, key, D.now_iso())
     conn.commit()
     notify(cfg, message)
 
 
-def record_error(conn, cfg: dict, message: str) -> None:
-    """Errore nella lettura da Telegram: lo mostra anche la web-app."""
-    D.meta_set(conn, "last_error", message)
-    D.meta_set(conn, "last_error_at", D.now_iso())
+# Ogni parte del giro ha il suo errore, che resta finché quella parte non riesce di nuovo: lo
+# mostrano «status» e la web-app (tranne quello di pubblicazione, che lì non può arrivare).
+ERRORS = {"telegram": "last_error", "trascrizione": "transcribe_error", "revisione": "review_error",
+          "backup": "backup_error", "pubblicazione": "publish_error"}
+
+
+def record_error(conn, cfg: dict, kind: str, message: str, notice: str | None = None) -> None:
+    """Segna l'errore e avvisa (con «notice», se serve una frase diversa)."""
+    D.meta_set(conn, ERRORS[kind], message)
+    D.meta_set(conn, ERRORS[kind] + "_at", D.now_iso())
     conn.commit()
-    _notify_throttled(conn, cfg, message)
+    _notify_throttled(conn, cfg, kind, notice or message)
 
 
-def clear_error(conn) -> None:
-    for k in ("last_error", "last_error_at", "last_notice_at"):
+def clear_error(conn, kind: str) -> bool:
+    """Il problema è passato (se torna, si avvisa subito). True se c'era un errore."""
+    had = bool(D.meta_get(conn, ERRORS[kind]))
+    for k in (ERRORS[kind], ERRORS[kind] + "_at", "notice:" + kind):
         D.meta_set(conn, k, None)
     conn.commit()
+    return had
 
 
 def mark_dirty(conn) -> None:
@@ -245,13 +256,70 @@ def cmd_chats(args) -> int:
     return asyncio.run(go())
 
 
-def do_sync(conn, cfg: dict, since: datetime | None = None):
+def do_sync(conn, cfg: dict, since: datetime | None = None, downloads_only: bool = False):
     from . import telegram_sync as T
 
     t0 = time.monotonic()
-    stats = asyncio.run(T.sync(conn, cfg, since=since))
+    stats = asyncio.run(T.sync(conn, cfg, since=since, downloads_only=downloads_only))
     log.info("Telegram: %s (in %.0fs)", stats, time.monotonic() - t0)
     return stats
+
+
+def missing_downloads(conn, rounds: int = 0) -> int:
+    """Vocali ancora da scaricare da Telegram, contando quelli non riusciti in almeno «rounds» giri."""
+    return conn.execute("SELECT COUNT(*) FROM messages WHERE media_status = 'pending' AND media_attempts >= ?",
+                        (rounds,)).fetchone()[0]
+
+
+def check_quiet(conn, cfg: dict) -> None:
+    """Dopo un aggiornamento riuscito: da troppi giorni non arriva nessun messaggio? Può essere un
+    silenzio vero, ma anche una chat che non si legge più (gruppo cambiato, account uscito)."""
+    limit = int(cfg.get("quiet_days") or 0)
+    last = conn.execute("SELECT MAX(ts) FROM messages WHERE kind <> 'service'").fetchone()[0]
+    days = int((time.time() - last) // 86400) if last else 0
+    if limit and days >= limit:
+        D.meta_set(conn, "quiet_days", str(days))
+        conn.commit()
+        _notify_throttled(conn, cfg, "silenzio", f"Da {days} giorni non arrivano messaggi nuovi. Se nel gruppo "
+                                                 "avete scritto, il Trascrittore non li sta ricevendo.")
+    else:
+        D.meta_set(conn, "quiet_days", None)
+        D.meta_set(conn, "notice:silenzio", None)
+        conn.commit()
+
+
+def do_transcribe(conn, cfg: dict, can_publish: bool) -> bool:
+    """Trascrive la coda a blocchi e intanto aggiorna la web-app."""
+    from . import transcribe as W
+
+    every = float(cfg["publish"].get("every_minutes") or 20) * 60
+    transcriber = W.Transcriber(cfg["transcription"])
+    failed = 0
+    try:
+        while True:
+            stats = W.run_pending(conn, cfg, budget_secs=every, transcriber=transcriber)
+            log.info("Whisper: %s", stats)
+            failed += stats.failed
+            if stats.total:
+                mark_dirty(conn)
+            if not stats.more:
+                break
+            if can_publish:
+                do_publish(conn, cfg)
+    except Exception as exc:  # noqa: BLE001 — la coda resta com'è: backup e pubblicazione si fanno lo stesso
+        if isinstance(exc, W.WhisperBroken):
+            log.error("%s", exc)
+        else:
+            log.exception("Trascrizione interrotta")
+        message = str(exc) or type(exc).__name__
+        record_error(conn, cfg, "trascrizione", message,
+                     notice=f"I vocali nuovi non si trascrivono: riprovo a ogni giro. {message}")
+        mark_dirty(conn)
+        return False
+    if failed:
+        _notify_throttled(conn, cfg, "vocali", ("1 vocale non si riesce" if failed == 1 else f"{failed} vocali non si "
+                          "riescono") + " a trascrivere: nella web-app risulta non riuscito.")
+    return True
 
 
 def do_publish(conn, cfg: dict) -> bool:
@@ -259,13 +327,12 @@ def do_publish(conn, cfg: dict) -> bool:
 
     try:
         P.publish(conn, cfg)
-    except P.PublishError as exc:
-        log.error("%s", exc)
-        D.meta_set(conn, "publish_error", str(exc))
-        conn.commit()
-        _notify_throttled(conn, cfg, str(exc))
+    except (P.PublishError, OSError, sqlite3.Error) as exc:
+        message = str(exc) if isinstance(exc, P.PublishError) else f"Pubblicazione non riuscita: {exc}"
+        log.error("%s", message)
+        record_error(conn, cfg, "pubblicazione", message)
         return False
-    D.meta_set(conn, "publish_error", None)
+    clear_error(conn, "pubblicazione")
     D.meta_set(conn, "publish_pending", None)
     conn.commit()
     return True
@@ -279,11 +346,9 @@ def do_backup(conn, cfg: dict) -> bool:
     except (B.BackupError, OSError, sqlite3.Error) as exc:
         message = str(exc) if isinstance(exc, B.BackupError) else f"Backup sul server non riuscito: {exc}"
         log.error("%s", message)
-        D.meta_set(conn, "backup_error", message)
-        D.meta_set(conn, "backup_error_at", D.now_iso())
-        conn.commit()
-        _notify_throttled(conn, cfg, message)
+        record_error(conn, cfg, "backup", message)
         return False
+    clear_error(conn, "backup")
     return True
 
 
@@ -331,32 +396,59 @@ def do_review(conn, cfg: dict) -> bool:
     """Revisione con Claude: applica i risultati arrivati e, se è attiva, manda i giorni nuovi."""
     from . import review as R
 
-    if R.in_flight(conn) is None and not R.configured(cfg):
-        return True
+    failed = R.counts(conn)["failed"]
     try:
+        if R.recover_interrupted(conn):          # la volta prima il Mac si è spento a metà
+            mark_dirty(conn)
+        if R.in_flight(conn) is None and not R.configured(cfg):
+            if clear_error(conn, "revisione"):   # spenta: l'errore di prima non vale più
+                mark_dirty(conn)
+            return True
         client = R.make_client(cfg)
         res = R.collect(conn, cfg, client=client)
         if res and res.get("ended") and not res.get("already"):
             mark_dirty(conn)
+        res = None
         if R.configured(cfg) and R.in_flight(conn) is None:
             days = R.pending_days(conn, cfg, first=cfg["review"].get("since") or None)
             if days:
                 res = R.review_now(conn, cfg, days, client=client)
                 if res and (res["done"] or res["failed"]):
                     mark_dirty(conn)
-    except R.ReviewError as exc:
-        log.error("%s", exc)
-        D.meta_set(conn, "review_error", str(exc))
-        D.meta_set(conn, "review_error_at", D.now_iso())
-        conn.commit()
+        _check_review(conn, cfg, res, R.counts(conn)["failed"] - failed)
+    except Exception as exc:  # noqa: BLE001 — la revisione è un di più: backup e pubblicazione si fanno lo stesso
+        if isinstance(exc, R.ReviewError):
+            log.error("%s", exc)
+        else:
+            log.exception("Revisione interrotta")
+        record_error(conn, cfg, "revisione", str(exc) if isinstance(exc, R.ReviewError)
+                     else f"Revisione non riuscita: {exc}")
         mark_dirty(conn)      # la web-app lo segnala
-        _notify_throttled(conn, cfg, str(exc))
         return False
-    if D.meta_get(conn, "review_error"):
-        D.meta_set(conn, "review_error", None)
-        D.meta_set(conn, "review_error_at", None)
+    if clear_error(conn, "revisione"):
         mark_dirty(conn)
     return True
+
+
+def _check_review(conn, cfg: dict, res: dict | None, failed: int) -> None:
+    """Avvisa dei vocali che Claude non è riuscito a rivedere («failed» in questo giro) e di una
+    revisione che non parte mai."""
+    from . import review as R
+
+    if failed > 0:
+        _notify_throttled(conn, cfg, "vocali-non-rivisti",
+                          ("1 vocale non rivisto" if failed == 1 else f"{failed} vocali non rivisti")
+                          + f" da Claude dopo {R.MAX_TRIES} tentativi: resta il testo di Whisper.")
+    waiting = D.meta_get(conn, "review_waiting_since")
+    if not (res and res["retry"] and not res["done"] and not res["failed"]):
+        if waiting:
+            D.meta_set(conn, "review_waiting_since", None)
+            conn.commit()
+    elif not waiting:
+        D.meta_set(conn, "review_waiting_since", D.now_iso())
+        conn.commit()
+    elif datetime.now(timezone.utc) - datetime.fromisoformat(waiting) > timedelta(hours=24):
+        raise R.ReviewError("Da più di un giorno Claude non risponde: la revisione riprova a ogni giro.")
 
 
 def cmd_sync(args) -> int:
@@ -377,7 +469,11 @@ def cmd_transcribe(args) -> int:
     cfg = C.load()
     with run_lock():
         conn = D.connect(C.DB_PATH)
-        stats = W.run_pending(conn, cfg, limit=args.limit)
+        try:
+            stats = W.run_pending(conn, cfg, limit=args.limit)
+        except W.WhisperBroken as exc:
+            print(f"✖ {exc}\n  I vocali restano in coda.")
+            return 1
         log.info("Whisper: %s", stats)
     return 0
 
@@ -407,31 +503,35 @@ def _run(args, cfg: dict) -> int:
     if not args.if_due or sync_due(conn, cfg):
         try:
             do_sync(conn, cfg)
-            clear_error(conn)
+            clear_error(conn, "telegram")
+            check_quiet(conn, cfg)
         except (T.NotAuthorized, T.ChatNotFound) as exc:
             log.error("%s", exc)
-            record_error(conn, cfg, str(exc))
+            record_error(conn, cfg, "telegram", str(exc))
         except Exception as exc:  # noqa: BLE001 — rete assente, Telegram irraggiungibile…
             log.exception("Aggiornamento da Telegram non riuscito")
-            record_error(conn, cfg, f"Aggiornamento da Telegram non riuscito: {exc}")
+            record_error(conn, cfg, "telegram", f"Aggiornamento da Telegram non riuscito: {exc}")
         mark_dirty(conn)      # anche un errore va pubblicato: la web-app lo mostra
+    elif missing_downloads(conn):      # vocali rimasti indietro: si riprova a ogni giro, non una volta al giorno
+        try:
+            if do_sync(conn, cfg, downloads_only=True).downloaded:
+                mark_dirty(conn)
+        except Exception as exc:  # noqa: BLE001 — ci pensa il giro dopo; gli errori veri li segna quello del mattino
+            log.warning("Vocali da riscaricare: %s", exc)
+    if late := missing_downloads(conn, rounds=3):
+        _notify_throttled(conn, cfg, "download", ("1 vocale non si scarica" if late == 1 else
+                                                  f"{late} vocali non si scaricano") + " da Telegram: riprovo a ogni giro.")
 
     can_publish = bool(D.meta_get(conn, "chat_id"))
-    if W.pending_count(conn):
-        every = float(cfg["publish"].get("every_minutes") or 20) * 60
-        transcriber = W.Transcriber(cfg["transcription"])
-        while True:   # trascrive a blocchi e intanto aggiorna la web-app
-            stats = W.run_pending(conn, cfg, budget_secs=every, transcriber=transcriber)
-            log.info("Whisper: %s", stats)
-            if stats.total:
-                mark_dirty(conn)
-            if not stats.more:
-                break
-            if can_publish:
-                do_publish(conn, cfg)
+    if not W.pending_count(conn) or do_transcribe(conn, cfg, can_publish):
+        if clear_error(conn, "trascrizione"):
+            mark_dirty(conn)
 
     if can_publish:
-        sync_web_settings(conn, cfg)
+        try:
+            sync_web_settings(conn, cfg)
+        except Exception:  # noqa: BLE001 — si riprova al prossimo giro
+            log.exception("Impostazioni della web-app non lette")
         do_review(conn, cfg)
 
     from . import backup as B
@@ -441,8 +541,16 @@ def _run(args, cfg: dict) -> int:
 
     if can_publish and (args.publish or D.meta_get(conn, "publish_pending")):
         do_publish(conn, cfg)
-    return 1 if any(D.meta_get(conn, k) for k in ("last_error", "publish_error", "backup_error",
-                                                  "review_error")) else 0
+    return 1 if any(D.meta_get(conn, k) for k in ERRORS.values()) else 0
+
+
+def _running() -> bool:
+    """Un altro processo sta facendo il giro (o una revisione) in questo momento."""
+    try:
+        with run_lock():
+            return False
+    except AlreadyRunning:
+        return True
 
 
 def cmd_status(args) -> int:
@@ -471,6 +579,12 @@ def cmd_status(args) -> int:
     err = D.meta_get(conn, "last_error")
     if err:
         print(f"  ⚠ ultimo errore ({when('last_error_at')}): {err}")
+    quiet = D.meta_get(conn, "quiet_days")
+    if quiet:
+        print(f"  ⚠ nessun messaggio nuovo da {quiet} giorni: se nel gruppo avete scritto, non stanno arrivando")
+    terr = D.meta_get(conn, "transcribe_error")
+    if terr:
+        print(f"  ⚠ trascrizioni ferme ({when('transcribe_error_at')}): {terr}")
     perr = D.meta_get(conn, "publish_error")
     if perr:
         print(f"  ⚠ pubblicazione sul server non riuscita: {perr}")
@@ -501,6 +615,9 @@ def cmd_status(args) -> int:
         if row:
             sent = datetime.fromisoformat(row["created_at"]).astimezone(tz).strftime("%d/%m/%Y %H:%M")
             print(f"                  in corso: {row['days']} giorni ({row['notes']} vocali) mandati il {sent}")
+        elif R.direct_open(conn) is not None:
+            print("                  " + ("in corso adesso" if _running() else
+                                          "interrotta a metà: riparte da sola al prossimo giro"))
         if rc["failed"]:
             print(f"                  non riusciti: {rc['failed']} (si rimettono in coda con «./trascrittore retry»)")
         rv = cfg["review"]
@@ -553,9 +670,16 @@ def cmd_review(args) -> int:
         print("Archivio non ancora creato: prima «./trascrittore login» e «./trascrittore run».")
         return 1
     try:
+        if R.direct_open(conn) is not None:      # sta girando adesso, oppure si è interrotta a metà
+            try:
+                with run_lock():
+                    R.recover_interrupted(conn)
+            except AlreadyRunning:
+                print("Adesso c'è una revisione in corso: finisce da sola tra poco.")
+                return 0
         if args.cancel:
             bid = R.cancel(conn, cfg)
-            print("Nessuna revisione in corso." if bid is None else
+            print("Nessun lotto in corso." if bid is None else
                   "Revisione fermata: quello che Claude ha già fatto si applica al prossimo giro, "
                   "il resto torna da rivedere.")
             return 0
@@ -604,7 +728,8 @@ def cmd_review(args) -> int:
                   f"({res['fixes']} correzioni, {res['doubts']} dubbi). Costo: {_usd(res['cost'])} "
                   f"({t_in} token in entrata, {t_out} in uscita).")
             if res["failed"]:
-                print(f"  {res['failed']} vocali non riusciti: «./trascrittore retry» li rimette in coda.")
+                print(f"  {res['failed']} vocali non riusciti dopo {R.MAX_TRIES} tentativi: «./trascrittore retry» li "
+                      "rimette in coda.")
             if res["retry"]:
                 print(f"  {res['retry']} vocali da rimandare: tornano da rivedere.")
             mark_dirty(conn)
@@ -630,7 +755,7 @@ def _review_import(R, conn, cfg: dict, cc_dir: Path) -> int:
             print(f"  {st['rejected']} vocali scartati: il testo di Claude era troppo diverso da quello di Whisper "
                   "(restano come prima).")
         if st["omitted"]:
-            print(f"  {st['omitted']} vocali mancavano nella risposta: restano con il testo di Whisper.")
+            print(f"  {st['omitted']} vocali mancavano nella risposta: restano da rivedere.")
         if st["updated"]:
             print(f"  Risposte ritoccate dopo l'importazione: {st['updated']} giorni, "
                   f"{st['redone']} vocali aggiornati.")
@@ -834,8 +959,9 @@ def _restore(B, cfg: dict, args, install: bool) -> int:
     os.replace(restored, C.DB_PATH)
     os.chmod(C.DB_PATH, 0o600)
     conn = D.connect(C.DB_PATH)
-    for k in ("publish_error", "backup_error", "backup_error_at", "last_notice_at"):
+    for k in ("publish_error", "publish_error_at", "backup_error", "backup_error_at"):
         D.meta_set(conn, k, None)
+    conn.execute("UPDATE meta SET v = NULL WHERE k LIKE 'notice:%'")
     D.meta_set(conn, "publish_pending", "1")
     conn.commit()
     conn.close()
@@ -861,7 +987,8 @@ def cmd_retry(args) -> int:
             "UPDATE messages SET transcript_status = 'pending', transcript_attempts = 0 "
             "WHERE transcript_status = 'failed' AND media_status = 'downloaded'").rowcount
         n3 = conn.execute(
-            "UPDATE messages SET review_status = NULL, review_error = NULL WHERE review_status = 'failed'").rowcount
+            "UPDATE messages SET review_status = NULL, review_error = NULL, review_attempts = NULL "
+            "WHERE review_status = 'failed'").rowcount
         conn.commit()
     print(f"Rimessi in coda: {n1} download, {n2} trascrizioni e {n3} revisioni.")
     return 0
@@ -912,7 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--estimate", action="store_true", help="solo la stima dei costi, senza mandare niente")
     p.add_argument("--wait", action="store_true", help="aspetta il lotto in blocco rimasto in corso (fino alla v0.6)")
     p.add_argument("--model", help="modello diverso da review.model (es. claude-haiku-5-5)")
-    p.add_argument("--cancel", action="store_true", help="ferma la revisione in corso")
+    p.add_argument("--cancel", action="store_true", help="ferma il lotto in blocco rimasto in corso (fino alla v0.6)")
     p.add_argument("--check", action="store_true", help="verifica gratis l'accesso a Claude")
     p.add_argument("--key", action="store_true", help="salva una chiave API di Anthropic in config.local.json")
     p.add_argument("--export", dest="export_cc", action="store_true",

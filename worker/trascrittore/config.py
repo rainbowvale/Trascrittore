@@ -33,6 +33,7 @@ DEFAULTS: dict[str, Any] = {
     "timezone": "Europe/Rome",
     "daily_time": "06:00",        # dopo quest'ora parte l'aggiornamento del giorno
     "rescan_days": 3,             # rilegge gli ultimi giorni per i messaggi modificati
+    "quiet_days": 4,              # avvisa se per tanti giorni non arriva nessun messaggio (0 = mai)
     "transcription": {
         "model": "mlx-community/whisper-large-v3-turbo",
         "language": "it",
