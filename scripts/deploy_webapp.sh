@@ -68,7 +68,8 @@ check_site() {  # check_site <url base>
   expect "$base/assets/app.js" "200"
   expect "$base/assets/icon-180.png" "200"           # icona per la schermata Home del telefono
   expect "$base/trascrittore.webmanifest" "200"
-  expect_header "$base/assets/app.css" "Strict-Transport-Security"
+  # sulla pagina e non su un file di assets/: quelli li tiene in memoria la CDN, anche con intestazioni vecchie
+  expect_header "$base/" "Strict-Transport-Security"
   expect "$base/lib/config.php" "403 404"            # interni: non esistono per il web
   expect "$base/lib/auth.php" "403 404"
   expect "$base/var/archivio.sqlite" "403 404"
